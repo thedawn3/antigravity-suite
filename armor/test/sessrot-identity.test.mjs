@@ -203,12 +203,24 @@ export async function testRotateTrajectoryCanBeDisabled() {
 }
 
 export async function testInbandBlockLogCarriesUpstreamBody() {
-  const { logs } = await runLadder(3, realShapedBody())
+  // 显式开启抓包时，才把上游原文片段落进日志用于归因
+  const { logs } = await runLadder(3, realShapedBody(), { capture: 'failure' })
   const lines = logs.filter((l) => l.includes('PASS-INBAND-BLOCK'))
   assert.ok(lines.length > 0, '这一发必然撞正文级过滤，日志里必须有 PASS-INBAND-BLOCK')
   const first = lines[0]
-  assert.ok(first.includes('上游原文:'), '必须把上游原文落日志，否则"被谁拦的"不可归因（实际: ' + first + '）')
+  assert.ok(first.includes('上游原文:'), '开启抓包时必须把上游原文落日志，否则"被谁拦的"不可归因（实际: ' + first + '）')
   assert.ok(/blocked by Gemini|rephrasing/i.test(first), '原文片段要真的是上游那句话（实际: ' + first + '）')
+}
+
+export async function testInbandBlockLogOmitsUpstreamBodyWhenCaptureOff() {
+  // 默认关闭抓包：普通日志不得含任何上游回复正文
+  const { logs } = await runLadder(3, realShapedBody())
+  const lines = logs.filter((l) => l.includes('PASS-INBAND-BLOCK'))
+  assert.ok(lines.length > 0, '这一发必然撞正文级过滤，日志里必须有 PASS-INBAND-BLOCK')
+  for (const l of lines) {
+    assert.ok(!/blocked by Gemini|rephrasing/i.test(l), '关闭抓包时日志不得含上游原文（实际: ' + l + '）')
+    assert.ok(l.includes('已省略'), '关闭抓包时应注明原文已省略（实际: ' + l + '）')
+  }
 }
 
 // ── 回归锁：中性替代文案不得再断言"历史由 sessionId 索引" ──

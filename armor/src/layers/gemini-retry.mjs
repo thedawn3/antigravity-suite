@@ -2532,7 +2532,7 @@ export async function handleSmartPassthrough({ req, res, body, headers, cfg, lad
       log('PASS-INBAND-BLOCK attempt=' + attempt + ' 正文即过滤提示 -> 上指令重发'
         + (hot.length ? '  本发出站残留触发词: ' + hot.join(',') + '（' + hotCount + ' 处）' : '  本发出站无已知触发词（说明触发的是未知措辞或纯结构）')
         // v1.8.5：上游原文必须落日志 —— 否则"被谁拦的、拦的是什么"只能靠猜
-        + '  上游原文: ' + blockSnippet(extractSseText(r.body).text || r.body))
+        + (cap ? '  上游原文: ' + blockSnippet(extractSseText(r.body).text || r.body) : '  上游原文: 已省略（未开启抓包）'))
       // v1.9.1 跳档：连续拦截且改写没有带来任何改善（含残留词清零后仍拦、拒答转过滤）——
       // 中间这几档发的是同一份内容，跳过它们直接去收尾的「裸奔 / 换会话号」，
       // 那两档是结构性变化，仍有独立价值，不该被一刀切停掉。
@@ -2605,7 +2605,7 @@ export async function handleSmartPassthrough({ req, res, body, headers, cfg, lad
       const hot = scanHotWordsInContents(sentReq || {})
       log('PASS-INBAND-BLOCK 本轮结束 -> 中性替代（不回传过滤原文，避免会话自毒化）'
         + (hot.length ? '  最后一发出站残留触发词: ' + hot.join(',') : '  最后一发出站无已知触发词')
-        + '  上游原文: ' + blockSnippet(extractSseText(r.body).text || r.body))
+        + (cap ? '  上游原文: ' + blockSnippet(extractSseText(r.body).text || r.body) : '  上游原文: 已省略（未开启抓包）'))
       gate(bf === 'raw' ? 'pass' : 'fallback', 'inband', { hot })
     }
     if (finishBlock) {
