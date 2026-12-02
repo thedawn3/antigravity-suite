@@ -45,7 +45,7 @@
     "maxRequestBytes": 3500000,
     "rotateSession": false,
     "rotateTrajectory": false,
-    "capture": "failure",
+    "capture": false,
     "blockFallback": "raw",
     "quietPass": true,
     "logMaxBytes": 10485760,

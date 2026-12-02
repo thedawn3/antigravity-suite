@@ -64,6 +64,7 @@ export function createDivertServer(cfg, opts = {}) {
     : createDetailLogger(cfg.logDir, {
       maxBytes: cfg.divert.detailMaxBytes ?? 8 * 1024 * 1024,
       keep: cfg.divert.detailKeep ?? 5,
+      metadataOnly: process.env.AARMOR_CAPTURE !== '1' && ![true, 'all', 'failure'].includes(cfg.divert.capture),
     })
   // 日志时间用本机时区（toISOString 是 UTC，会比电脑时间早 8 小时）
   const say = (...a) => {

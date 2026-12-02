@@ -43,11 +43,15 @@ export function createRotatingLogger(file, { maxBytes = 10 * 1024 * 1024, keep =
 }
 
 /** 结构化明细日志：NDJSON，与 divert.log（Suite 展示）完全分离。 */
-export function createDetailLogger(dir, { maxBytes = 8 * 1024 * 1024, keep = 5 } = {}) {
+export function createDetailLogger(dir, { maxBytes = 8 * 1024 * 1024, keep = 5, metadataOnly = false } = {}) {
   const writer = createRotatingLogger(join(dir, 'detail.log'), { maxBytes, keep })
   return {
     file: writer.file,
     event(ev, fields = {}) {
+      if (metadataOnly) {
+        const { rid, attempt, status, bytes, frames, rounds, decision, reason } = fields
+        fields = { rid, attempt, status, bytes, frames, rounds, decision, reason }
+      }
       let line
       try { line = JSON.stringify({ t: new Date().toISOString(), ev, ...fields }) + '\n' } catch { return }
       writer.write(line)

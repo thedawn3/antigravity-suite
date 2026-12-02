@@ -1,0 +1,12 @@
+[extend]
+useDefault = true
+
+[[rules]]
+id = "curl-auth-user"
+
+[[rules.allowlists]]
+description = "Synthetic refusal classifier fixture only"
+condition = "AND"
+regexTarget = "match"
+paths = ['''^armor/test/refusal\.test\.mjs$''']
+regexes = ['''^curl -X POST http://TARGET/login` 对比响应差异.*\n  fenced: '## 流程''']
