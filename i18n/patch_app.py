@@ -597,34 +597,37 @@ def run_patch_for_app(app_path: str, force: bool = False, extra_backup: bool = F
 
     already_patched = check_is_patched(asar_path)
 
-    # Refresh canonical backup when app.asar is clean/unpatched (e.g. after auto-update)
-    if not already_patched or not os.path.exists(bak_path):
-        print(f"[*] Creating/refreshing canonical original backup: {bak_path}")
-        shutil.copy2(asar_path, bak_path)
-        if os.path.exists(plist_path):
-            shutil.copy2(plist_path, plist_bak_path)
-    else:
-        print(f"[+] Canonical backup already exists at {bak_path}")
-        if os.path.exists(plist_path) and not os.path.exists(plist_bak_path):
-            shutil.copy2(plist_path, plist_bak_path)
-
-    if extra_backup:
-        backup_dir = os.path.join(SCRIPT_DIR, "backups")
-        os.makedirs(backup_dir, exist_ok=True)
-        ts = datetime.now().strftime("%Y%m%d_%H%M%S")
-        ts_backup = os.path.join(backup_dir, f"app.asar.{ts}.bak")
-        print(f"[*] Saving timestamped backup to {ts_backup}")
-        shutil.copy2(asar_path, ts_backup)
-
-    print(f"[*] Reading app.asar archive ({app_path})...")
-    header, file_map = asar_tool.read_archive_into_memory(asar_path)
-    engine_code = load_engine_code()
-    menu_cfg = load_menu_map()
-
-    apply_patches_to_file_map(file_map, engine_code, menu_cfg)
-
-    print("[*] Repacking and computing SHA256 integrity blocks...")
+    # 包内备份（app.asar.bak / Info.plist.bak）也要进事务快照：它们写在 .app 内部，
+    # 原签名并未覆盖。若在快照之后才写，重签失败回滚会还原出一个「带多余未签名文件」
+    # 的包，签名校验照样过不了。
     with signing_transaction(app_path):
+        # Refresh canonical backup when app.asar is clean/unpatched (e.g. after auto-update)
+        if not already_patched or not os.path.exists(bak_path):
+            print(f"[*] Creating/refreshing canonical original backup: {bak_path}")
+            shutil.copy2(asar_path, bak_path)
+            if os.path.exists(plist_path):
+                shutil.copy2(plist_path, plist_bak_path)
+        else:
+            print(f"[+] Canonical backup already exists at {bak_path}")
+            if os.path.exists(plist_path) and not os.path.exists(plist_bak_path):
+                shutil.copy2(plist_path, plist_bak_path)
+
+        if extra_backup:
+            backup_dir = os.path.join(SCRIPT_DIR, "backups")
+            os.makedirs(backup_dir, exist_ok=True)
+            ts = datetime.now().strftime("%Y%m%d_%H%M%S")
+            ts_backup = os.path.join(backup_dir, f"app.asar.{ts}.bak")
+            print(f"[*] Saving timestamped backup to {ts_backup}")
+            shutil.copy2(asar_path, ts_backup)
+
+        print(f"[*] Reading app.asar archive ({app_path})...")
+        header, file_map = asar_tool.read_archive_into_memory(asar_path)
+        engine_code = load_engine_code()
+        menu_cfg = load_menu_map()
+
+        apply_patches_to_file_map(file_map, engine_code, menu_cfg)
+
+        print("[*] Repacking and computing SHA256 integrity blocks...")
         header_sha256 = asar_tool.write_archive_from_memory(asar_path, header, file_map)
         update_info_plist_asar_integrity(app_path, header_sha256)
 
