@@ -1,0 +1,4 @@
+data: {"response":{"candidates":[{"content":{"role":"model","parts":[{"thoughtSignature":"fixture-thought-signature-placeholder","functionCall":{"name":"find_by_name","args":{"toolSummary":"Find files in workspace","toolAction":"Finding files","SearchDirectory":"d:\\Desktop\\VintedBrowser-v1.0.103","Pattern":"*"},"id":"call_646006"}}]}}],"usageMetadata":{"promptTokenCount":21392,"candidatesTokenCount":59,"totalTokenCount":21615,"thoughtsTokenCount":164},"modelVersion":"gemini-3.8-flash-tiered","responseId":"resp-fixture-ok-001"},"traceId":"0000000000000002","metadata":{}}
+
+data: {"response":{"candidates":[{"content":{"role":"model","parts":[{"text":""}]},"finishReason":"STOP"}],"usageMetadata":{"promptTokenCount":21392,"candidatesTokenCount":59,"totalTokenCount":21615,"cachedContentTokenCount":15565,"thoughtsTokenCount":164},"modelVersion":"gemini-3.8-flash-tiered","responseId":"resp-fixture-ok-001"},"traceId":"0000000000000002","metadata":{}}
+

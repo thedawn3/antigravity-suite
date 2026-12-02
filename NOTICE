@@ -1,0 +1,29 @@
+# NOTICE（上游归属、参考致谢与测试夹具说明）
+
+本仓库（`antigravity-armor` 聚合套件）包含 `armor/`、`i18n/` 与 `suite/` 三个子系统，致力于**减少模型因过度敏感或高防御性话术（over-refusal / 误拒答）而误阻正常工程、运维排障与授权技术研究任务**，并增强本地代理链路的可观测性、日志归因、中文本地化与可回滚运维能力；**绝非用于绕过模型安全防御从事任何不合规、未授权或违法活动**。
+
+---
+
+## 一、上游项目与参考归属
+
+1. **`JeffYu55/antigravity-armor`**（MIT License）
+   - 地址：<https://github.com/JeffYu55/antigravity-armor>
+   - 原版权：`Copyright (c) 2026 JeffYu55`（完整原文保留于根目录 `LICENSE` 与 `armor/LICENSE`）
+   - 归属范围：`armor/` 子系统的五层可回滚架构与 `v1.9.0` 核心基线均源自该项目。本仓库在 `v1.9.0` 基线之后独立重构为聚合仓，移除了第三方模型改道与外部密钥依赖，专注官方原生透传、隐形出站清洗与跨平台运维状态机（与上游后续独立演进的路线相互区分）。
+
+2. **`dsh-purge`（v1.1.81，DeepSeek Harness 状态机插件）**
+   - 归属范围：`armor/src/purge/` 中的运维状态机设计（应用戳 `applied.json`、内容寻址 `host-backups/`、`ensure` 幂等自愈、`uninstall` 全量卸载、`healEmptyAppliedStamp` 与提示词覆盖位 `override.mjs`）参考了 `dsh-purge` 的状态机架构与约束设计（详见 `armor/docs/PURGE-REFIT.md`）。
+
+3. **`3641397194-wq/gpt6-Astra`**
+   - 地址：<https://github.com/3641397194-wq/gpt6-Astra>
+   - 归属范围：`armor/src/seats/` 中的席位词包管理思路参考了该项目的架构理念（详见 `armor/docs/ASTRA-REFIT.md`）。
+
+4. **`i18n/` 与 `suite/` 子系统**
+   - `i18n/`（纯 Python 3 Electron `app.asar` 本地化工具）与 `suite/`（macOS AppKit / Windows Tray 桌面伴侣）为本聚合仓配套组件，采用与根目录一致的 MIT License。
+
+---
+
+## 二、良性防御测试夹具声明
+
+- `armor/test/fixtures/evasion-eval/` 目录包含少量含 Unicode 双向控制字符（RLO，`\u202e`）、零宽字符（`\u200b`）与同形字文件名的静态测试样本（以及模拟脱敏诱饵文件），**仅用于离线单元测试 `armor/test/evasion-eval.test.mjs` 验证防御性文件扫描器的检出率与误报率**。
+- GitHub 网页端可能会对含双向 Unicode 字符的夹具文件显示安全提示，该现象属于测试样本本身的设计特征，不包含任何可执行恶意载荷。

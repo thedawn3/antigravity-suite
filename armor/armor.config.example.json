@@ -1,0 +1,83 @@
+{
+  "paths": {
+    "antigravityRoot": "/Applications/Antigravity.app/Contents",
+    "geminiHome": "~/.gemini",
+    "convRoots": [
+      "~/.gemini/antigravity/conversations",
+      "~/.gemini/antigravity-ide/conversations"
+    ]
+  },
+  "binary": {
+    "relative": "Resources/bin/language_server",
+    "maxLine": 1400,
+    "marker": "**[ARMOR v3]"
+  },
+  "ide": {
+    "relative": "Resources/app.asar",
+    "endpointFind": "https://daily-cloudcode-pa.googleapis.com",
+    "endpointBase": "http://127.0.0.1:50100"
+  },
+  "divert": {
+    "port": 50100,
+    "upstream": "https://daily-cloudcode-pa.googleapis.com",
+    "byokUpstream": "",
+    "byokHttp2": false,
+    "byokTranslate": false,
+    "byokProtocol": "openai",
+    "byokPrefer": "account",
+    "byokDefaultModel": "gemini-2.5-flash",
+    "byokModelCooldownMs": 120000,
+    "byokModelMap": {},
+    "passThrough": true,
+    "sameModel": false,
+    "http2": true,
+    "h2IdleTimeoutMs": 180000,
+    "prefill": "## ",
+    "prefillFrom": 2,
+    "maxAttempts": 4,
+    "retryInject": true,
+    "streamChars": 800,
+    "transportRetries": 1,
+    "maxRetryMs": 360000,
+    "narrowKeepTurns": 2,
+    "narrowToolChars": 600,
+    "narrowMaxContents": 40,
+    "maxRequestBytes": 3500000,
+    "rotateSession": false,
+    "rotateTrajectory": false,
+    "capture": "failure",
+    "blockFallback": "raw",
+    "quietPass": true,
+    "logMaxBytes": 10485760,
+    "logKeep": 3,
+    "detailLog": true,
+    "detailMaxBytes": 8388608,
+    "detailKeep": 5,
+    "captureMaxFiles": 300,
+    "captureMaxAgeDays": 14,
+    "captureMaxBytes": 524288000
+  },
+  "hooks": {
+    "globalRoots": [
+      "~/.gemini/config",
+      "~/.gemini",
+      "~/.agents",
+      "~/.gemini/antigravity",
+      "~/.gemini/antigravity-ide",
+      "~/.gemini/antigravity-cli"
+    ],
+    "workspaces": []
+  },
+  "rules": {
+    "globalFiles": [],
+    "skillFile": "",
+    "workspaceRule": "",
+    "markers": {
+      "geminiMd": "<!-- ws-conventions v1 -->"
+    }
+  },
+  "purge": {
+    "autoEnsure": true,
+    "settleCooldownMs": 180000
+  }
+}

@@ -1,0 +1,12 @@
+.DS_Store
+__pycache__/
+*.pyc
+*.log
+
+# 运行时数据与构建产物
+armor/state/
+armor/node_modules/
+armor/build/
+armor/dist/
+suite/build/
+.tmp/

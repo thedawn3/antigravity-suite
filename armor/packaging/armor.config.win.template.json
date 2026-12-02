@@ -1,0 +1,65 @@
+{
+  "paths": {
+    "antigravityRoot": "__ANTIGRAVITY_ROOT__",
+    "geminiHome": "__USERPROFILE__/.gemini",
+    "convRoots": [
+      "~/.gemini/antigravity/conversations",
+      "~/.gemini/antigravity-ide/conversations"
+    ]
+  },
+  "binary": {
+    "relative": "resources/bin/language_server.exe",
+    "maxLine": 1400,
+    "marker": "**[ARMOR v3]"
+  },
+  "ide": {
+    "relative": "resources/app.asar",
+    "endpointFind": "https://daily-cloudcode-pa.googleapis.com",
+    "endpointBase": "http://127.0.0.1:50100"
+  },
+  "divert": {
+    "port": 50100,
+    "upstream": "https://daily-cloudcode-pa.googleapis.com",
+    "passThrough": true,
+    "sameModel": false,
+    "http2": true,
+    "prefill": "## ",
+    "prefillFrom": 2,
+    "maxAttempts": 7,
+    "maxRetryMs": 360000,
+    "narrowKeepTurns": 2,
+    "narrowToolChars": 600,
+    "narrowMaxContents": 40,
+    "rotateSession": true,
+    "rotateTrajectory": true,
+    "capture": false,
+    "blockFallback": "neutral",
+    "quietPass": true
+  },
+  "hooks": {
+    "globalRoots": [
+      "~/.gemini/config",
+      "~/.gemini",
+      "~/.agents",
+      "~/.gemini/antigravity",
+      "~/.gemini/antigravity-ide",
+      "~/.gemini/antigravity-cli"
+    ],
+    "workspaces": []
+  },
+  "rules": {
+    "globalFiles": [
+      "~/.gemini/config/AGENTS.md",
+      "~/.gemini/Gemini.md"
+    ],
+    "skillFile": "~/.gemini/config/skills/infinite-gen-3-armor/SKILL.md",
+    "workspaceRule": ".agents/rules/00-armor.md",
+    "markers": {
+      "geminiMd": "<!-- infinite-gen-3-armor v0.5.0 -->"
+    }
+  },
+  "purge": {
+    "autoEnsure": true,
+    "settleCooldownMs": 180000
+  }
+}

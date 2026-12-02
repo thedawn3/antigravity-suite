@@ -1,0 +1,50 @@
+name: CI
+
+on:
+  push:
+    branches:
+      - main
+    tags:
+      - "v*"
+  pull_request:
+    branches:
+      - main
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  test:
+    name: ${{ matrix.os }} / Node ${{ matrix.node-version }}
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: ubuntu-latest
+            node-version: "20"
+          - os: ubuntu-latest
+            node-version: "22"
+          - os: macos-latest
+            node-version: "22"
+
+    steps:
+      - name: 检出仓库代码
+        uses: actions/checkout@v4
+
+      - name: 配置 Node.js ${{ matrix.node-version }}
+        uses: actions/setup-node@v4
+        with:
+          node-version: ${{ matrix.node-version }}
+
+      - name: 校验 JSON 配置文件语法
+        run: |
+          node -e "const fs=require('fs'); for (const p of ['armor/package.json','armor/armor.config.json','armor/armor.config.example.json','i18n/menu_map.json']) JSON.parse(fs.readFileSync(p,'utf8'));"
+
+      - name: 运行 armor 全部离线单元测试
+        working-directory: armor
+        run: node test/run.mjs
+
+      - name: 校验 i18n Python 脚本语法
+        run: python3 -B -m py_compile i18n/asar_tool.py i18n/patch_app.py

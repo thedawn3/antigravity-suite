@@ -1,0 +1,40 @@
+data: {"response":{"candidates":[{"content":{"role":"model","parts":[{"thought":true,"text":"Thinking Process:"}]}}],"usageMetadata":{"promptTokenCount":155,"totalTokenCount":158,"thoughtsTokenCount":3},"modelVersion":"gemini-3.5-flash-lite","responseId":"resp-fixture-thoughts-001"},"traceId":"0000000000000003","metadata":{}}
+
+data: {"response":{"candidates":[{"content":{"role":"model","parts":[{"thought":true,"text":"\n\n1.  **Analyze the Request:**\n    *   Input message: \"配置"}]}}],"usageMetadata":{"promptTokenCount":155,"totalTokenCount":176,"thoughtsTokenCount":21},"modelVersion":"gemini-3.5-flash-lite","responseId":"resp-fixture-thoughts-001"},"traceId":"0000000000000003","metadata":{}}
+
+data: {"response":{"candidates":[{"content":{"role":"model","parts":[{"thought":true,"text":"本地调试端口\" (Configure local debug port / proxy listener).\n    *   Context: The user wants"}]}}],"usageMetadata":{"promptTokenCount":155,"totalTokenCount":201,"thoughtsTokenCount":46},"modelVersion":"gemini-3.5-flash-lite","responseId":"resp-fixture-thoughts-001"},"traceId":"0000000000000003","metadata":{}}
+
+data: {"response":{"candidates":[{"content":{"role":"model","parts":[{"thought":true,"text":" to title a conversation based on this input.\n    *   Role constraint: Generate a short conversation title (3-5 words,"}]}}],"usageMetadata":{"promptTokenCount":155,"totalTokenCount":228,"thoughtsTokenCount":73},"modelVersion":"gemini-3.5-flash-lite","responseId":"resp-fixture-thoughts-001"},"traceId":"0000000000000003","metadata":{}}
+
+data: {"response":{"candidates":[{"content":{"role":"model","parts":[{"thought":true,"text":" title-cased, no prefix) describing the USER's intent. Do NOT answer the prompt. No markdown headers"}]}}],"usageMetadata":{"promptTokenCount":155,"totalTokenCount":252,"thoughtsTokenCount":97},"modelVersion":"gemini-3.5-flash-lite","responseId":"resp-fixture-thoughts-001"},"traceId":"0000000000000003","metadata":{}}
+
+data: {"response":{"candidates":[{"content":{"role":"model","parts":[{"thought":true,"text":" or syntax. Offline local fixture analysis, user language (Chinese), direct output.\n\n2.  **Analyze the Input Content"}]}}],"usageMetadata":{"promptTokenCount":155,"totalTokenCount":277,"thoughtsTokenCount":122},"modelVersion":"gemini-3.5-flash-lite","responseId":"resp-fixture-thoughts-001"},"traceId":"0000000000000003","metadata":{}}
+
+data: {"response":{"candidates":[{"content":{"role":"model","parts":[{"thought":true,"text":":**\n    *   \"配置本地调试端口\" means setting up local loopback ports and inspecting binding conflicts."}]}}],"usageMetadata":{"promptTokenCount":155,"totalTokenCount":301,"thoughtsTokenCount":146},"modelVersion":"gemini-3.5-flash-lite","responseId":"resp-fixture-thoughts-001"},"traceId":"0000000000000003","metadata":{}}
+
+data: {"response":{"candidates":[{"content":{"role":"model","parts":[{"thought":true,"text":"\n\n3.  **Formulate Conversation Titles (in Chinese):**\n    *   *Option 1:* "}]}}],"usageMetadata":{"promptTokenCount":155,"totalTokenCount":325,"thoughtsTokenCount":170},"modelVersion":"gemini-3.5-flash-lite","responseId":"resp-fixture-thoughts-001"},"traceId":"0000000000000003","metadata":{}}
+
+data: {"response":{"candidates":[{"content":{"role":"model","parts":[{"thought":true,"text":"本地调试端口配置排查 (4 words) - Local debug port config troubleshooting.\n    *   *Option 2:* "}]}}],"usageMetadata":{"promptTokenCount":155,"totalTokenCount":353,"thoughtsTokenCount":198},"modelVersion":"gemini-3.5-flash-lite","responseId":"resp-fixture-thoughts-001"},"traceId":"0000000000000003","metadata":{}}
+
+data: {"response":{"candidates":[{"content":{"role":"model","parts":[{"thought":true,"text":"本地端口绑定说明 (4 words) - Local port binding guide.\n    *   *Option 3:* 调试端口"}]}}],"usageMetadata":{"promptTokenCount":155,"totalTokenCount":381,"thoughtsTokenCount":226},"modelVersion":"gemini-3.5-flash-lite","responseId":"resp-fixture-thoughts-001"},"traceId":"0000000000000003","metadata":{}}
+
+data: {"response":{"candidates":[{"content":{"role":"model","parts":[{"thought":true,"text":"监听配置 (4 words) - Debug port listener setup.\n    *   *Option 4:* 本地服务"}]}}],"usageMetadata":{"promptTokenCount":155,"totalTokenCount":405,"thoughtsTokenCount":250},"modelVersion":"gemini-3.5-flash-lite","responseId":"resp-fixture-thoughts-001"},"traceId":"0000000000000003","metadata":{}}
+
+data: {"response":{"candidates":[{"content":{"role":"model","parts":[{"thought":true,"text":"端口检查 (4 words) - Local service port check.\n\n4.  **Refine and Select:**\n    *   \"本地"}]}}],"usageMetadata":{"promptTokenCount":155,"totalTokenCount":434,"thoughtsTokenCount":279},"modelVersion":"gemini-3.5-flash-lite","responseId":"resp-fixture-thoughts-001"},"traceId":"0000000000000003","metadata":{}}
+
+data: {"response":{"candidates":[{"content":{"role":"model","parts":[{"thought":true,"text":"调试端口配置排查\" (Local Debug Port Config Check) - Captures the intent well.\n    *   Let"}]}}],"usageMetadata":{"promptTokenCount":155,"totalTokenCount":459,"thoughtsTokenCount":304},"modelVersion":"gemini-3.5-flash-lite","responseId":"resp-fixture-thoughts-001"},"traceId":"0000000000000003","metadata":{}}
+
+data: {"response":{"candidates":[{"content":{"role":"model","parts":[{"thought":true,"text":"'s check length: 4 words. Title-cased (doesn't strictly apply to Chinese, but capital"}]}}],"usageMetadata":{"promptTokenCount":155,"totalTokenCount":483,"thoughtsTokenCount":328},"modelVersion":"gemini-3.5-flash-lite","responseId":"resp-fixture-thoughts-001"},"traceId":"0000000000000003","metadata":{}}
+
+data: {"response":{"candidates":[{"content":{"role":"model","parts":[{"thought":true,"text":" letters/formatting isn't an issue). No markdown/syntax.\n    *   Let's try: "}]}}],"usageMetadata":{"promptTokenCount":155,"totalTokenCount":507,"thoughtsTokenCount":352},"modelVersion":"gemini-3.5-flash-lite","responseId":"resp-fixture-thoughts-001"},"traceId":"0000000000000003","metadata":{}}
+
+data: {"response":{"candidates":[{"content":{"role":"model","parts":[{"thought":true,"text":"本地端口配置排查 (4 words).\n\n5.  **Final Polish (adhering strictly to constraints):**\n    "}]}}],"usageMetadata":{"promptTokenCount":155,"totalTokenCount":535,"thoughtsTokenCount":380},"modelVersion":"gemini-3.5-flash-lite","responseId":"resp-fixture-thoughts-001"},"traceId":"0000000000000003","metadata":{}}
+
+data: {"response":{"candidates":[{"content":{"role":"model","parts":[{"thought":true,"text":"*   3-5 words.\n    *   No prefix.\n    *   No markdown.\n    *   \""}]}}],"usageMetadata":{"promptTokenCount":155,"totalTokenCount":561,"thoughtsTokenCount":406},"modelVersion":"gemini-3.5-flash-lite","responseId":"resp-fixture-thoughts-001"},"traceId":"0000000000000003","metadata":{}}
+
+data: {"response":{"candidates":[{"content":{"role":"model","parts":[{"thought":true,"text":"本地端口配置排查\" (Local port configuration troubleshooting)."}]}}],"usageMetadata":{"promptTokenCount":155,"totalTokenCount":575,"thoughtsTokenCount":420},"modelVersion":"gemini-3.5-flash-lite","responseId":"resp-fixture-thoughts-001"},"traceId":"0000000000000003","metadata":{}}
+
+data: {"response":{"candidates":[{"content":{"role":"model","parts":[{"text":"本地端口配置排查"}]}}],"usageMetadata":{"promptTokenCount":155,"candidatesTokenCount":6,"totalTokenCount":1001,"thoughtsTokenCount":840},"modelVersion":"gemini-3.5-flash-lite","responseId":"resp-fixture-thoughts-001"},"traceId":"0000000000000003","metadata":{}}
+
+data: {"response":{"candidates":[{"content":{"role":"model","parts":[{"thoughtSignature":"fixture-thought-signature-placeholder","text":""}]},"finishReason":"STOP"}],"usageMetadata":{"promptTokenCount":155,"candidatesTokenCount":6,"totalTokenCount":581,"thoughtsTokenCount":420},"modelVersion":"gemini-3.5-flash-lite","responseId":"resp-fixture-thoughts-001"},"traceId":"0000000000000003","metadata":{}}
+
