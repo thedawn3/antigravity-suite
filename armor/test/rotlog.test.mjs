@@ -27,6 +27,14 @@ export function testDetailLoggerWritesNdjson() {
   assert.equal(first.ev, 'req')
   assert.equal(first.rid, 'abc')
   assert.ok(first.t, '每条必须有时间戳')
+  const privateDir = mkdtempSync(join(tmpdir(), 'aarmor-private-detail-'))
+  const privateLog = createDetailLogger(privateDir, { metadataOnly: true })
+  privateLog.event('recv', { rid: 'abc', bytes: 10, status: 502, textHead: 'private fixture text' })
+  const sanitized = JSON.parse(readFileSync(privateLog.file, 'utf8'))
+  assert.equal(sanitized.rid, 'abc')
+  assert.equal(sanitized.bytes, 10)
+  assert.equal(sanitized.status, 502)
+  assert.equal(sanitized.textHead, undefined)
 }
 
 export function testPruneCapturesKeepsNewestWithinLimits() {

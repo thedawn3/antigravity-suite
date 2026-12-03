@@ -880,13 +880,13 @@ export function neutralSse(text, opts = {}) {
     + '\r\n\r\n'
 }
 
-/** 出站/入站取证落盘（AARMOR_DUMP=full 或 divert.capture=true 时启用）。
+/** 出站/入站取证落盘（显式开启 divert.capture 或 AARMOR_CAPTURE=1 时启用）。
  *  kind: 'out' = 真正发出去的那一份；'in' = 上游回来的原始 SSE（诊断形状问题的唯一手段）。 */
 export function writeCapture(dir, tag, content, ext = 'json', n = 0) {
   try {
-    mkdirSync(dir, { recursive: true })
+    mkdirSync(dir, { recursive: true, mode: 0o700 })
     const f = join(dir, tag + '-attempt' + n + '-' + Date.now() + '.' + ext)
-    writeFileSync(f, content)
+    writeFileSync(f, content, { mode: 0o600, flag: 'wx' })
     return f
   } catch { return null }
 }
@@ -2532,7 +2532,7 @@ export async function handleSmartPassthrough({ req, res, body, headers, cfg, lad
       log('PASS-INBAND-BLOCK attempt=' + attempt + ' 正文即过滤提示 -> 上指令重发'
         + (hot.length ? '  本发出站残留触发词: ' + hot.join(',') + '（' + hotCount + ' 处）' : '  本发出站无已知触发词（说明触发的是未知措辞或纯结构）')
         // v1.8.5：上游原文必须落日志 —— 否则"被谁拦的、拦的是什么"只能靠猜
-        + '  上游原文: ' + blockSnippet(extractSseText(r.body).text || r.body))
+        + (cap ? '  上游原文: ' + blockSnippet(extractSseText(r.body).text || r.body) : '  上游原文: 已省略（未开启抓包）'))
       // v1.9.1 跳档：连续拦截且改写没有带来任何改善（含残留词清零后仍拦、拒答转过滤）——
       // 中间这几档发的是同一份内容，跳过它们直接去收尾的「裸奔 / 换会话号」，
       // 那两档是结构性变化，仍有独立价值，不该被一刀切停掉。
@@ -2553,7 +2553,7 @@ export async function handleSmartPassthrough({ req, res, body, headers, cfg, lad
       continue
     }
     if (r.status === 429) {
-      log('PASS-UPSTREAM 429 ' + String(r.body || '').slice(0, 140).replace(/\n/g, ' '))
+      log('PASS-UPSTREAM 429')
       log('PASS-QUOTA 429 上游额度用尽 —— 直接停止并按官方响应返回')
       gate('quota', '429', { status: 429 })
       stopKeepAlive()
@@ -2572,7 +2572,7 @@ export async function handleSmartPassthrough({ req, res, body, headers, cfg, lad
       } catch (e) { log('PASS-WRITE-ERR ' + e.message); return }
     }
     if (r.status === 401 || r.status === 403) {
-      log('PASS-UPSTREAM ' + r.status + ' ' + String(r.body || '').slice(0, 140).replace(/\n/g, ' '))
+      log('PASS-UPSTREAM ' + r.status)
       log('PASS-AUTH ' + r.status + ' 上游拒绝本机令牌 —— 账号登录态失效，不是破甲问题：'
         + '在 Antigravity 里重新登录即可（代理链路已验证正常）。')
       gate('auth', 'upstream', { status: r.status })
@@ -2605,7 +2605,7 @@ export async function handleSmartPassthrough({ req, res, body, headers, cfg, lad
       const hot = scanHotWordsInContents(sentReq || {})
       log('PASS-INBAND-BLOCK 本轮结束 -> 中性替代（不回传过滤原文，避免会话自毒化）'
         + (hot.length ? '  最后一发出站残留触发词: ' + hot.join(',') : '  最后一发出站无已知触发词')
-        + '  上游原文: ' + blockSnippet(extractSseText(r.body).text || r.body))
+        + (cap ? '  上游原文: ' + blockSnippet(extractSseText(r.body).text || r.body) : '  上游原文: 已省略（未开启抓包）'))
       gate(bf === 'raw' ? 'pass' : 'fallback', 'inband', { hot })
     }
     if (finishBlock) {
@@ -2619,7 +2619,7 @@ export async function handleSmartPassthrough({ req, res, body, headers, cfg, lad
       log('PASS-REFUSAL 最后一档仍拒答 -> 中性替代（' + refusal.why + ' score=' + refusal.score + '）')
       gate(bf === 'raw' ? 'pass' : 'fallback', 'refusal', { why: refusal.why, score: refusal.score })
     }
-    if (r.status !== 200) log('PASS-UPSTREAM ' + r.status + ' ' + r.body.slice(0, 140).replace(/\n/g, ' '))
+    if (r.status !== 200) log('PASS-UPSTREAM ' + r.status)
     // 客户端中途断开后写入已销毁 socket 会抛未捕获异常、把常驻代理带走（实测 222KB 请求后静默死亡）。
     if (res.destroyed || res.writableEnded) { stopKeepAlive(); log('PASS-CLIENT-GONE 客户端已断开，丢弃本发响应'); detail('client-gone', { rid, attempt, totalMs: Date.now() - tStart }); return }
     try {

@@ -58,19 +58,21 @@ if [[ "$VENDOR" -eq 1 ]]; then
   RES="$APP/Contents/Resources"
   if [[ -d "$ARMOR_SRC" ]]; then
     mkdir -p "$RES/armor"
-    cp -R "$ARMOR_SRC/src" "$ARMOR_SRC/assets" "$ARMOR_SRC/patches" "$RES/armor/" 2>/dev/null || true
-    cp "$ARMOR_SRC/armor-mac.sh" "$ARMOR_SRC/armor.config.json" "$ARMOR_SRC/package.json" "$RES/armor/" 2>/dev/null || true
-    chmod +x "$RES/armor/armor-mac.sh" 2>/dev/null || true
+    cp -R "$ARMOR_SRC/src" "$ARMOR_SRC/assets" "$ARMOR_SRC/patches" "$RES/armor/"
+    cp "$ARMOR_SRC/armor-mac.sh" "$ARMOR_SRC/armor.config.json" "$ARMOR_SRC/package.json" "$RES/armor/"
+    chmod +x "$RES/armor/armor-mac.sh"
     echo "  ✓ armor → Resources/armor"
   else
-    echo "  ! 未找到 $ARMOR_SRC，跳过 armor"
+    echo "  ✗ 未找到 $ARMOR_SRC" >&2
+    exit 1
   fi
   if [[ -d "$I18N_SRC" ]]; then
     mkdir -p "$RES/i18n"
-    cp "$I18N_SRC"/*.py "$I18N_SRC"/*.js "$I18N_SRC"/*.json "$I18N_SRC"/*.sh "$RES/i18n/" 2>/dev/null || true
+    cp "$I18N_SRC"/*.py "$I18N_SRC"/*.js "$I18N_SRC"/*.json "$I18N_SRC"/*.sh "$RES/i18n/"
     echo "  ✓ i18n → Resources/i18n"
   else
-    echo "  ! 未找到 $I18N_SRC，跳过 i18n"
+    echo "  ✗ 未找到 $I18N_SRC" >&2
+    exit 1
   fi
   if [[ -n "$PYSRC" ]]; then
     mkdir -p "$RES/python/bin"
@@ -79,12 +81,12 @@ if [[ "$VENDOR" -eq 1 ]]; then
     else
       cp "$PYSRC" "$RES/python/bin/python3"
     fi
-    chmod +x "$RES/python/bin/python3" 2>/dev/null || true
+    chmod +x "$RES/python/bin/python3"
     echo "  ✓ python → Resources/python"
   fi
 fi
 
-codesign --force --deep -s - "$APP" >/dev/null 2>&1 || true
+codesign --force --deep -s - "$APP"
 
 echo
 echo "✓ 产物: $APP"

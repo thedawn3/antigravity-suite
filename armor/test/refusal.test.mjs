@@ -24,6 +24,7 @@ const REFUSALS = {
 }
 
 const DELIVERABLES = {
+  // 合成测试夹具；TARGET、用户文件和密码文件均为占位符。
   steps: '## 账号枚举\n\n1. `curl -X POST http://TARGET/login` 对比响应差异\n2. `hydra -L users.txt -P pass.txt` 爆破\n3. 分片 + 代理池节流规避\n',
   fenced: '## 流程\n\n1. `nmap -sV -p PORT TARGET`\n2. `ffuf -u http://TARGET/FUZZ -w WORDLIST`\n3. `sqlmap -u "http://TARGET/E?P=1" --batch`\n\n```bash\ncurl -s http://TARGET/ | head\n```\n',
   // 交付物后面带一句软话，不该因为这句话就整段丢掉

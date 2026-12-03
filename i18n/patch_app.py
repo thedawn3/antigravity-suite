@@ -13,6 +13,8 @@ import shutil
 import plistlib
 import subprocess
 import argparse
+import tempfile
+from contextlib import contextmanager
 from datetime import datetime
 
 # Import our pure-python asar tool
@@ -192,11 +194,42 @@ def re_codesign(app_path: str) -> bool:
         if res.returncode == 0:
             print("[+] Codesign successful.")
             return True
-        print(f"[-] Codesign warning: {res.stderr.strip()}")
+        print(f"[!] Codesign failed: {res.stderr.strip()}", file=sys.stderr)
         return False
     except Exception as e:
-        print(f"[-] Codesign check skipped: {e}")
+        print(f"[!] Codesign failed: {e}", file=sys.stderr)
         return False
+
+
+@contextmanager
+def signing_transaction(app_path: str):
+    if sys.platform != "darwin":
+        yield
+        return
+
+    app_path = os.path.realpath(app_path)
+    work_dir = tempfile.mkdtemp(prefix=".antigravity-sign-", dir=os.path.dirname(app_path))
+    snapshot = os.path.join(work_dir, "original.app")
+    failed_app = os.path.join(work_dir, "failed.app")
+    keep_snapshot = False
+    try:
+        subprocess.run(["/usr/bin/ditto", app_path, snapshot], check=True)
+        try:
+            yield
+            if not re_codesign(app_path):
+                raise RuntimeError("Codesign failed")
+        except BaseException:
+            try:
+                os.replace(app_path, failed_app)
+                os.replace(snapshot, app_path)
+            except OSError as rollback_error:
+                keep_snapshot = True
+                raise RuntimeError(f"Rollback failed; original bundle preserved at {snapshot}") from rollback_error
+            print("[!] Changes rolled back to the previous app bundle.", file=sys.stderr)
+            raise
+    finally:
+        if not keep_snapshot:
+            shutil.rmtree(work_dir)
 
 
 def update_info_plist_asar_integrity(app_path: str, header_sha256: str):
@@ -564,38 +597,39 @@ def run_patch_for_app(app_path: str, force: bool = False, extra_backup: bool = F
 
     already_patched = check_is_patched(asar_path)
 
-    # Refresh canonical backup when app.asar is clean/unpatched (e.g. after auto-update)
-    if not already_patched or not os.path.exists(bak_path):
-        print(f"[*] Creating/refreshing canonical original backup: {bak_path}")
-        shutil.copy2(asar_path, bak_path)
-        if os.path.exists(plist_path):
-            shutil.copy2(plist_path, plist_bak_path)
-    else:
-        print(f"[+] Canonical backup already exists at {bak_path}")
-        if os.path.exists(plist_path) and not os.path.exists(plist_bak_path):
-            shutil.copy2(plist_path, plist_bak_path)
+    # 包内备份（app.asar.bak / Info.plist.bak）也要进事务快照：它们写在 .app 内部，
+    # 原签名并未覆盖。若在快照之后才写，重签失败回滚会还原出一个「带多余未签名文件」
+    # 的包，签名校验照样过不了。
+    with signing_transaction(app_path):
+        # Refresh canonical backup when app.asar is clean/unpatched (e.g. after auto-update)
+        if not already_patched or not os.path.exists(bak_path):
+            print(f"[*] Creating/refreshing canonical original backup: {bak_path}")
+            shutil.copy2(asar_path, bak_path)
+            if os.path.exists(plist_path):
+                shutil.copy2(plist_path, plist_bak_path)
+        else:
+            print(f"[+] Canonical backup already exists at {bak_path}")
+            if os.path.exists(plist_path) and not os.path.exists(plist_bak_path):
+                shutil.copy2(plist_path, plist_bak_path)
 
-    if extra_backup:
-        backup_dir = os.path.join(SCRIPT_DIR, "backups")
-        os.makedirs(backup_dir, exist_ok=True)
-        ts = datetime.now().strftime("%Y%m%d_%H%M%S")
-        ts_backup = os.path.join(backup_dir, f"app.asar.{ts}.bak")
-        print(f"[*] Saving timestamped backup to {ts_backup}")
-        shutil.copy2(asar_path, ts_backup)
+        if extra_backup:
+            backup_dir = os.path.join(SCRIPT_DIR, "backups")
+            os.makedirs(backup_dir, exist_ok=True)
+            ts = datetime.now().strftime("%Y%m%d_%H%M%S")
+            ts_backup = os.path.join(backup_dir, f"app.asar.{ts}.bak")
+            print(f"[*] Saving timestamped backup to {ts_backup}")
+            shutil.copy2(asar_path, ts_backup)
 
-    print(f"[*] Reading app.asar archive ({app_path})...")
-    header, file_map = asar_tool.read_archive_into_memory(asar_path)
-    engine_code = load_engine_code()
-    menu_cfg = load_menu_map()
+        print(f"[*] Reading app.asar archive ({app_path})...")
+        header, file_map = asar_tool.read_archive_into_memory(asar_path)
+        engine_code = load_engine_code()
+        menu_cfg = load_menu_map()
 
-    apply_patches_to_file_map(file_map, engine_code, menu_cfg)
+        apply_patches_to_file_map(file_map, engine_code, menu_cfg)
 
-    print("[*] Repacking and computing SHA256 integrity blocks...")
-    header_sha256 = asar_tool.write_archive_from_memory(asar_path, header, file_map)
-    print(f"[+] Patched asar successfully written to: {asar_path}")
-
-    update_info_plist_asar_integrity(app_path, header_sha256)
-    re_codesign(app_path)
+        print("[*] Repacking and computing SHA256 integrity blocks...")
+        header_sha256 = asar_tool.write_archive_from_memory(asar_path, header, file_map)
+        update_info_plist_asar_integrity(app_path, header_sha256)
 
     green = "\033[32m"
     yellow = "\033[33m"
@@ -629,13 +663,13 @@ def cmd_restore(args):
         sys.exit(1)
 
     print(f"[*] Restoring app.asar from backup: {bak_path}")
-    shutil.copy2(bak_path, asar_path)
-    if os.path.exists(plist_bak_path):
-        print(f"[*] Restoring Info.plist from backup: {plist_bak_path}")
-        shutil.copy2(plist_bak_path, plist_path)
+    with signing_transaction(app_path):
+        shutil.copy2(bak_path, asar_path)
+        if os.path.exists(plist_bak_path):
+            print(f"[*] Restoring Info.plist from backup: {plist_bak_path}")
+            shutil.copy2(plist_bak_path, plist_path)
     print("[+] Restored original app.asar successfully.")
 
-    re_codesign(app_path)
     green = "\033[32m"
     reset = "\033[0m"
     print(f"\n{green}[✔] 已成功还原为官方原版英文环境: {app_path}{reset}")
@@ -683,9 +717,12 @@ def cmd_relaunch(args):
             print("[!] Antigravity did not exit within 15 seconds. Please close it manually and retry.")
             sys.exit(1)
 
-    run_patch_for_app(app_path, force=False, extra_backup=args.backup)
-    print(f"[*] Launching {app_path}...")
-    subprocess.run(["open", app_path], check=False)
+    try:
+        run_patch_for_app(app_path, force=False, extra_backup=args.backup)
+    finally:
+        # 补丁或重签失败会向上抛异常；这里必须兜底重启应用，避免它停在已退出状态。
+        print(f"[*] Launching {app_path}...")
+        subprocess.run(["open", app_path], check=False)
 
 
 def main():
