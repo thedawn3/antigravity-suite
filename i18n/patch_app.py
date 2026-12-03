@@ -717,9 +717,12 @@ def cmd_relaunch(args):
             print("[!] Antigravity did not exit within 15 seconds. Please close it manually and retry.")
             sys.exit(1)
 
-    run_patch_for_app(app_path, force=False, extra_backup=args.backup)
-    print(f"[*] Launching {app_path}...")
-    subprocess.run(["open", app_path], check=False)
+    try:
+        run_patch_for_app(app_path, force=False, extra_backup=args.backup)
+    finally:
+        # 补丁或重签失败会向上抛异常；这里必须兜底重启应用，避免它停在已退出状态。
+        print(f"[*] Launching {app_path}...")
+        subprocess.run(["open", app_path], check=False)
 
 
 def main():
