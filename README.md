@@ -13,13 +13,13 @@
 >
 > `armor/` 已移除第三方模型改道与外部 API 密钥依赖，坚持官方原生透传；当服务端基于安全策略触发硬性合规拦截时，系统默认按 `blockFallback: "raw"` 原样保留并直出官方提示。完整边界与免责声明见 [SECURITY.md](SECURITY.md)、[LICENSE](LICENSE) 与 [NOTICE](NOTICE)。
 
-Google Antigravity 生态增强与运维聚合仓库，包含三套可独立运行、可回滚的子系统：
+Google Antigravity 生态增强与运维聚合仓库，包含三套可独立运行、可回滚的子系统（官方客户端已原生支持中文，原 `i18n/` 汉化子系统已退役，通用 ASAR/签名工具已迁入 `capsule/`）：
 
 | 子目录 | 定位 | 详细文档 |
 |---|---|---|
-| `armor/` | **五层可复现本地透明代理与运维状态机（v1.9.0+）**：L1 `language_server` 等长补丁、L2 规则/技能、L3 生命周期钩子、L4 `app.asar` 本地回环端点指向、L5 本地 `divert` 透明代理（`127.0.0.1:50100`）与 `purge` 戳自愈 | [armor/README.md](armor/README.md)、[armor/docs/MANUAL.md](armor/docs/MANUAL.md) |
-| `i18n/` | **Antigravity 中文本地化一键管理工具**：纯 Python 3 原生 `app.asar` 解包/在位补丁/SHA-256 校验重算与 macOS 保留 Entitlements 自动重签名 | [i18n/README.md](i18n/README.md) |
-| `suite/` | **桌面伴侣托盘应用（macOS AppKit / Windows Tray）**：集成状态展示、一键开关与登录自启（`build-macos.sh`、`build-windows.sh`、`install-login.sh`） | 源码见 `suite/macos/`、`suite/windows/` |
+| `armor/` | **免改包单域名 MITM 透明代理与运维状态机（默认 `mode: "mitm"`）**：零修改官方 `/Applications/Antigravity.app`；通过 `~/.aarmor/mitm/` 本地 EC 证书 + `SSL_CERT_FILE` + `~/.zprofile` 双门控仅解密 `daily-cloudcode-pa.googleapis.com` 并叠加 L5 `divert` 清洗/重试；默认停用旧 L3 放行钩子以恢复官方原生权限控制（兼容旧 `mode: "patch"`） | [armor/README.md](armor/README.md)、[armor/docs/MANUAL.md](armor/docs/MANUAL.md) |
+| `capsule/` | **Antigravity 2.0 Composer 上下文与配额胶囊（可选旧改包模式工具）**：保留纯 Python 3 `asar_tool.py` / `app_bundle.py` 与离线单测；免改包模式下默认由 `suite/` macOS 顶部菜单栏只读展示上下文/配额摘要 | [capsule/README.md](capsule/README.md) |
+| `suite/` | **桌面伴侣托盘应用（macOS AppKit / Windows Tray）**：一键启用/卸载免改包 MITM 代理、实时日志通知，并在 macOS 顶部菜单栏显示当前上下文占比、`7d`/`5h` 配额与今日用量 | 源码见 `suite/macos/`、`suite/windows/` |
 
 ---
 
@@ -27,7 +27,7 @@ Google Antigravity 生态增强与运维聚合仓库，包含三套可独立运�
 
 本项目严格遵循开源协议与归属要求（完整列表见 [NOTICE](NOTICE)）：
 
-- **[`JeffYu55/antigravity-armor`](https://github.com/JeffYu55/antigravity-armor)**（MIT License，`Copyright (c) 2026 JeffYu55`）：`armor/` 五层架构与 `v1.9.0` 核心基线的直接上游来源。本仓库自 `v1.9.0` 基线独立重构为 `armor/` + `i18n/` + `suite/` 聚合仓，移除第三方模型改道与密钥依赖并专注官方原生透传、隐形出站清洗与跨平台运维状态机（与上游后续独立演进的 `pure-neon` / `D-ladder` 路线相互区分）。
+- **[`JeffYu55/antigravity-armor`](https://github.com/JeffYu55/antigravity-armor)**（MIT License，`Copyright (c) 2026 JeffYu55`）：`armor/` 五层架构与 `v1.9.0` 核心基线的直接上游来源。本仓库自 `v1.9.0` 基线独立重构为 `armor/` + `capsule/` + `suite/` 聚合仓（原 `i18n/` 随官方客户端原生支持中文已退役），移除第三方模型改道与密钥依赖并专注官方原生透传、隐形出站清洗与跨平台运维状态机（与上游后续独立演进的 `pure-neon` / `D-ladder` 路线相互区分）。
 - **`dsh-purge`（v1.1.81，DeepSeek Harness 运维状态机插件）**：`armor/src/purge/` 状态机设计（应用戳 `applied.json`、内容寻址 `host-backups/`、`ensure` 幂等自愈、`uninstall` 全量卸载与提示词覆盖位）的设计参考来源，映射详情见 [armor/docs/PURGE-REFIT.md](armor/docs/PURGE-REFIT.md)。
 - **[`3641397194-wq/gpt6-Astra`](https://github.com/3641397194-wq/gpt6-Astra)**：`armor/src/seats/` 席位词包机制的思路参考来源，详见 [armor/docs/ASTRA-REFIT.md](armor/docs/ASTRA-REFIT.md)。
 
@@ -61,19 +61,23 @@ Google Antigravity 生态增强与运维聚合仓库，包含三套可独立运�
 # 0. 复制公开配置模板并按本机路径调整
 cp armor/armor.config.example.json armor/armor.config.json
 
-# 1. 运行 armor 离线单元测试（零外部依赖，Node >= 20，347 项单测）
+# 1. 运行 armor 离线单元测试（零外部依赖，Node >= 20，含免改包 MITM 测试）
 cd armor && node test/run.mjs
 
 # 2. 只读体检与审计（不写盘）
 node src/cli.mjs status
+node src/cli.mjs mitm status
 node src/cli.mjs verify --json
 
-# 3. 预览安装 / 幂等自愈（默认 dry-run，加 --apply 才落盘）
+# 3. 预览免改包安装 / 幂等自愈（默认 dry-run，加 --apply 才落盘；不修改官方 .app）
 node src/cli.mjs install
 node src/cli.mjs ensure
+# 或 macOS 一键入口：./armor-mac.sh armor（启用） / ./armor-mac.sh restore（卸载）
 
-# 4. 查看中文本地化状态（只读）
-cd ../i18n && ./run.sh status
+# 4. 查看上下文胶囊状态与运行离线单测（先切回仓库根目录，不改盘）
+cd .. && python3 -B capsule/patch_capsule.py status
+node --test capsule/test_capsule_engine.mjs
+python3 -B -m unittest capsule/test_capsule.py -v
 ```
 
 ## 良性防御测试夹具说明

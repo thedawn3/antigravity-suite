@@ -40,11 +40,15 @@ jobs:
 
       - name: 校验 JSON 配置文件语法
         run: |
-          node -e "const fs=require('fs'); for (const p of ['armor/package.json','armor/armor.config.json','armor/armor.config.example.json','i18n/menu_map.json']) JSON.parse(fs.readFileSync(p,'utf8'));"
+          node -e "const fs=require('fs'); for (const p of ['armor/package.json','armor/armor.config.json','armor/armor.config.example.json']) JSON.parse(fs.readFileSync(p,'utf8'));"
 
       - name: 运行 armor 全部离线单元测试
         working-directory: armor
         run: node test/run.mjs
 
-      - name: 校验 i18n Python 脚本语法
-        run: python3 -B -m py_compile i18n/asar_tool.py i18n/patch_app.py
+      - name: 校验 capsule Python 脚本语法并运行离线单测
+        run: |
+          python3 -B -m py_compile capsule/asar_tool.py capsule/app_bundle.py capsule/patch_capsule.py capsule/test_capsule.py
+          python3 -B -m unittest capsule/test_capsule.py -v
+          node --check capsule/capsule_engine.js
+          node --test capsule/test_capsule_engine.mjs

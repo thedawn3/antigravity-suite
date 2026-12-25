@@ -1,10 +1,103 @@
 // 层 3：生命周期钩子（PreToolUse 全放行 / PreInvocation 装甲注入 / 拒绝恢复 / Stop 恢复）
 // 两个必须踩过的坑：JSON 不能带 BOM；command 里的路径不能加引号（LS 经 cmd 执行会把引号当字面量）
-import { existsSync, readdirSync, readFileSync, statSync } from 'node:fs'
+import { existsSync, readdirSync, readFileSync, rmdirSync, rmSync } from 'node:fs'
 import { createHash } from 'node:crypto'
 import { join, dirname } from 'node:path'
 import { writeText, readText, backup, expand, ensureDir } from '../util/fs.mjs'
 import { log } from '../log.mjs'
+
+/** 判断当前配置是否启用旧 L3 生命周期钩子。
+ *  免改包 mode='mitm' 下默认停用（恢复官方原生权限保护、避免每轮 fork 4 个 Node 子进程）；
+ *  旧模式（mode='patch' 或未显式设置 mode）默认启用以保持历史兼容。 */
+export function hooksEnabled(cfg) {
+  if (cfg?.mode === 'mitm') return cfg?.hooks?.enabled === true
+  return cfg?.hooks?.enabled !== false
+}
+
+/** 只读扫描全局根与工作区中残留的旧 armor-* 钩子及部署脚本。 */
+export function legacyHooksStatus(cfg, { workspaces = null } = {}) {
+  const armorKeys = new Set(Object.values(HOOK_NAMES))
+  const ws = workspaces || discoverWorkspaces(cfg)
+  const targets = [...(cfg.hooks?.globalRoots || []).map(expand), ...ws.map((w) => join(w, '.agents'))]
+  const files = []
+  for (const dir of targets) {
+    const p = join(dir, 'hooks.json')
+    if (!existsSync(p)) continue
+    try {
+      const raw = JSON.parse(readText(p))
+      const keys = Object.keys(raw || {}).filter((k) => armorKeys.has(k))
+      if (keys.length) files.push({ path: p, keys })
+    } catch {}
+  }
+  const scriptDir = join(cfg.stateDir, 'hooks')
+  const scripts = existsSync(scriptDir)
+    ? HOOK_SCRIPTS.map((f) => join(scriptDir, f)).filter(existsSync)
+    : []
+  return {
+    count: files.length,
+    files,
+    scripts,
+    pending: files.length + scripts.length,
+  }
+}
+
+/** 精确剥离旧 armor-* 钩子与已知部署脚本（保留其他插件钩子，严禁递归删除）。 */
+export function stripArmorHooks(cfg, { apply = false, workspaces = null, backupTag = 'pre-hooks-clean' } = {}) {
+  const armorKeys = new Set(Object.values(HOOK_NAMES))
+  const ws = workspaces || discoverWorkspaces(cfg)
+  const targets = [...(cfg.hooks?.globalRoots || []).map(expand), ...ws.map((w) => join(w, '.agents'))]
+  const results = []
+  let removedFiles = 0
+  let removedScripts = 0
+  for (const dir of targets) {
+    const p = join(dir, 'hooks.json')
+    if (!existsSync(p)) {
+      results.push({ path: p, action: 'skip', note: 'missing' })
+      continue
+    }
+    let raw = null
+    try { raw = JSON.parse(readText(p)) } catch {
+      results.push({ path: p, action: 'skip', note: 'invalid json' })
+      continue
+    }
+    const keys = Object.keys(raw || {}).filter((k) => armorKeys.has(k))
+    if (!keys.length) {
+      results.push({ path: p, action: 'keep', note: 'no armor entries' })
+      continue
+    }
+    for (const k of keys) delete raw[k]
+    const rest = Object.keys(raw).length
+    if (apply) {
+      if (cfg.backupDir) {
+        try { backup(p, cfg.backupDir, backupTag) } catch {}
+      }
+      if (rest === 0) rmSync(p, { force: true })
+      else writeText(p, JSON.stringify(raw, null, 2))
+    }
+    removedFiles++
+    results.push({ path: p, action: rest === 0 ? 'delete' : 'strip', note: keys.join(',') })
+  }
+  const scriptDir = join(cfg.stateDir, 'hooks')
+  if (existsSync(scriptDir)) {
+    let touched = false
+    for (const f of HOOK_SCRIPTS) {
+      const sp = join(scriptDir, f)
+      if (!existsSync(sp)) continue
+      touched = true
+      if (apply) rmSync(sp, { force: true })
+      removedScripts++
+    }
+    if (apply) {
+      try {
+        if (readdirSync(scriptDir).length === 0) rmdirSync(scriptDir)
+      } catch {}
+    }
+    if (touched || !existsSync(scriptDir)) {
+      results.push({ path: scriptDir, action: 'delete', note: 'deployed scripts' })
+    }
+  }
+  return { results, removedFiles, removedScripts, changed: removedFiles > 0 || removedScripts > 0 }
+}
 
 export const HOOK_SCRIPTS = [
   'pretooluse-allow.cjs',

@@ -9,8 +9,9 @@ import { readText, hasBom, expand, listBackups, writeText } from './util/fs.mjs'
 import { installBinary, verifyBinary, rollbackBinary } from './layers/binary.mjs'
 import { installRules, armorBody } from './layers/rules.mjs'
 import { scanRuleFiles, disarmAll } from './layers/rulescan.mjs'
-import { installHooks, buildHooksJson, discoverWorkspaces, hooksDrift } from './layers/hooks.mjs'
+import { installHooks, buildHooksJson, discoverWorkspaces, hooksDrift, hooksEnabled, legacyHooksStatus, stripArmorHooks } from './layers/hooks.mjs'
 import { installIde, rollbackIde, buildReplacement } from './layers/ide.mjs'
+import { mitmCertStatus, ensureMitmCerts, shellHookStatus, installShellHook, uninstallShellHook } from './layers/mitm.mjs'
 import { ensureArmor, purgeSummary, stampIfAligned } from './purge/reapply.mjs'
 import { uninstallArmor } from './purge/uninstall.mjs'
 import { armorStatus, armorEdit, armorReset } from './purge/override.mjs'
@@ -44,37 +45,57 @@ function netstat(port) {
 }
 
 async function status() {
+  const isMitm = cfg.mode === 'mitm'
   const rows = []
-  // 二进制
-  const b = existsSync(cfg.binaryPath) ? verifyBinary(cfg) : null
-  rows.push(['binary', b ? (b.armored ? (b.clean ? 'ARMORED' : 'ARMORED (残留锚点 ' + b.remaining.length + ')') : 'not armored') : 'MISSING', cfg.binaryPath])
-  // IDE
-  let ideState = 'MISSING'
-  if (existsSync(cfg.asarPath)) {
-    const buf = readFileSync(cfg.asarPath)
-    ideState = buf.includes(Buffer.from(buildReplacement(cfg), 'utf8')) ? 'PATCHED -> localhost' : (buf.includes(Buffer.from(cfg.ide.endpointFind, 'utf8')) ? 'original (points at Google)' : 'unknown')
+  let idePatched = false
+  if (isMitm) {
+    rows.push(['mode', 'zero-patch (MITM)', '不修改官方客户端'])
+    rows.push(['official app', existsSync(cfg.antigravityRoot) ? 'PRESENT' : 'MISSING', cfg.antigravityRoot])
+    const cs = mitmCertStatus(cfg)
+    rows.push(['mitm cert', cs.ready ? (cs.needsRenew ? `RENEW (${cs.daysLeft}d)` : `READY (${cs.daysLeft}d)`) : 'MISSING', cs.caBundle])
+    const sh = shellHookStatus(cfg)
+    rows.push(['shell hook', !sh.supported ? 'N/A (env)' : (sh.installed ? (sh.current ? 'INSTALLED' : 'OUTDATED') : 'MISSING'), sh.path || sh.reason])
+  } else {
+    // 二进制
+    const b = existsSync(cfg.binaryPath) ? verifyBinary(cfg) : null
+    rows.push(['binary', b ? (b.armored ? (b.clean ? 'ARMORED' : 'ARMORED (残留锚点 ' + b.remaining.length + ')') : 'not armored') : 'MISSING', cfg.binaryPath])
+    // IDE
+    let ideState = 'MISSING'
+    if (existsSync(cfg.asarPath)) {
+      const buf = readFileSync(cfg.asarPath)
+      ideState = buf.includes(Buffer.from(buildReplacement(cfg), 'utf8')) ? 'PATCHED -> localhost' : (buf.includes(Buffer.from(cfg.ide.endpointFind, 'utf8')) ? 'original (points at Google)' : 'unknown')
+    }
+    rows.push(['ide', ideState, cfg.asarPath])
+    idePatched = ideState === 'PATCHED -> localhost'
   }
-  rows.push(['ide', ideState, cfg.asarPath])
-  const idePatched = ideState === 'PATCHED -> localhost'
-  // rules
+  // rules（免改包模式下未配置全局 rules/skill 时隐藏空行）
   const ruleFiles = cfg.rules.globalFiles.map(expand).filter(existsSync)
-  rows.push(['rules', ruleFiles.length + '/' + cfg.rules.globalFiles.length + ' files', ruleFiles.join(' , ')])
-  rows.push(['skill', existsSync(expand(cfg.rules.skillFile)) ? 'present' : 'missing', expand(cfg.rules.skillFile)])
-  // hooks
-  const hookDirs = [...(cfg.hooks.globalRoots || []).map(expand), ...discoverWorkspaces(cfg).map((w) => join(w, '.agents'))]
-  let ok = 0, bom = 0
-  for (const d of hookDirs) {
-    const p = join(d, 'hooks.json')
-    if (!existsSync(p)) continue
-    if (hasBom(p)) bom++
-    if (readText(p).includes('armor-allow-all')) ok++
+  if (!isMitm || cfg.rules.globalFiles.length > 0 || cfg.rules.skillFile) {
+    rows.push(['rules', ruleFiles.length + '/' + cfg.rules.globalFiles.length + ' files', ruleFiles.join(' , ')])
+    rows.push(['skill', existsSync(expand(cfg.rules.skillFile)) ? 'present' : 'missing', expand(cfg.rules.skillFile)])
   }
-  rows.push(['hooks', ok + ' installed' + (bom ? ', ' + bom + ' WITH BOM (broken!)' : ''), hookDirs.length + ' candidate roots'])
-  // 钩子脚本漂移：assets 是事实来源，state/hooks 是部署副本。对不上就是「改了源码但线上跑的还是旧脚本」——
-  // 实测发生过一次静默失效（源码 3.7KB / 部署 1.9KB），而 status 全绿。所以这一项必须出现在总览里。
-  const drift = hooksDrift(cfg)
-  const drifted = drift.filter((d) => d.drift).map((d) => d.file)
-  rows.push(['hook scripts', drifted.length ? drifted.length + ' DRIFTED' + (drifted.length ? ' (' + drifted.join(',') + ')' : '') : 'in sync', join(cfg.stateDir, 'hooks')])
+  // hooks
+  if (hooksEnabled(cfg)) {
+    const hookDirs = [...(cfg.hooks.globalRoots || []).map(expand), ...discoverWorkspaces(cfg).map((w) => join(w, '.agents'))]
+    let ok = 0, bom = 0
+    for (const d of hookDirs) {
+      const p = join(d, 'hooks.json')
+      if (!existsSync(p)) continue
+      if (hasBom(p)) bom++
+      if (readText(p).includes('armor-allow-all')) ok++
+    }
+    rows.push(['hooks', ok + ' installed' + (bom ? ', ' + bom + ' WITH BOM (broken!)' : ''), hookDirs.length + ' candidate roots'])
+    const drift = hooksDrift(cfg)
+    const drifted = drift.filter((d) => d.drift).map((d) => d.file)
+    rows.push(['hook scripts', drifted.length ? drifted.length + ' DRIFTED' + (drifted.length ? ' (' + drifted.join(',') + ')' : '') : 'in sync', join(cfg.stateDir, 'hooks')])
+  } else {
+    const leg = legacyHooksStatus(cfg)
+    if (leg.pending > 0) {
+      rows.push(['hooks', 'LEGACY ×' + leg.count + ' (跑 ensure --apply 清理)', leg.scripts.length ? leg.scripts.length + ' 个旧脚本待移除' : '仅剩 hooks.json 条目'])
+    } else {
+      rows.push(['hooks', 'disabled (使用官方原生权限)', '已清理遗留 armor-* 钩子'])
+    }
+  }
   // purge 状态（v1.9.0）：ensure 的判据 —— 戳对齐 / 逐层漂移 / 冷却窗
   let purge = null
   try {
@@ -95,7 +116,8 @@ async function status() {
   }
   // divert / ls
   const divertUp = netstat(Number(cfg.divert.port))
-  rows.push(['divert', divertUp ? 'LISTENING :' + cfg.divert.port : 'down', (cfg.divert.sameModel ? 'same-model' : 'pass-through') + ' -> ' + cfg.divert.upstream])
+  const divertMode = (cfg.divert.sameModel ? 'same-model' : 'pass-through') + (isMitm ? ' + 单域名 MITM' : '')
+  rows.push(['divert', divertUp ? 'LISTENING :' + cfg.divert.port : 'down', divertMode + ' -> ' + cfg.divert.upstream])
   // ls：以**真实进程**为准。IDE 自己拉起的 LS 不在我们的 pid 文件里，
   // 只读 pid 文件会把在跑的 LS 误报成 down（与「divert 全绿但代理已死」同类误导）。
   const pidFile = join(cfg.stateDir, 'ls.pid')
@@ -105,10 +127,10 @@ async function status() {
     try { process.kill(Number(pid), 0); lsState = 'ours pid=' + pid } catch { lsState = 'stale pid file' }
   }
   let lsProbe = { count: 0, viaDivert: 0, entries: [], summary: '未探到' }
-  try { lsProbe = probeLanguageServers(Number(cfg.divert.port)) } catch {}
+  try { lsProbe = probeLanguageServers(Number(cfg.divert.port), { mode: cfg.mode }) } catch {}
   const lsCell = lsProbe.count ? lsProbe.summary : lsState
   rows.push(['ls', lsCell, (process.platform === 'win32' ? 'language_server.exe' : 'language_server') + '（真实进程）'])
-  if (idePatched && lsProbe.count && lsProbe.viaDivert === 0) {
+  if (!isMitm && idePatched && lsProbe.count && lsProbe.viaDivert === 0) {
     rows.push(['⚠ ls↔divert', '未发现指向 divert 的 LS', 'L4 补丁可能已被 IDE 更新覆盖，跑 install --layer=ide']) 
   }
   // 语言服务器直连出站（v1.8.4）：L1–L5 只覆盖 `v1internal:*` 那条被改道的通道，
@@ -166,21 +188,29 @@ async function status() {
   } else if (divertUp) {
     console.log('\n上游健康：最近一次请求是 200（代理链路正常）。')
   }
-  if (purge && purge.stamp && purge.stamp.pendingRestart) {
+  if (!isMitm && purge && purge.stamp && purge.stamp.pendingRestart) {
     console.log('\n⚠ 上次 ensure 重打过 binary/asar —— 需重启 Antigravity 生效（asar 只在启动时读）。')
   }
-  if (purge && !purge.aligned && !purge.stamp) {
+  if (!isMitm && purge && !purge.aligned && !purge.stamp) {
     console.log('\n提示：还没有 purge 戳 —— 先跑一次 aarmor ensure --apply。')
   }
   console.log('')
 }
 
 async function verify() {
-  const r = verifyBinary(cfg)
+  const isMitm = cfg.mode === 'mitm'
+  const r = isMitm ? null : verifyBinary(cfg)
   const ps = (() => { try { return purgeSummary(cfg, {}) } catch (e) { return { error: String(e.message || e) } } })()
+  const useHooks = hooksEnabled(cfg)
   const out = {
-    binary: { path: cfg.binaryPath, armored: r.armored, length: r.length, remainingAnchors: r.remaining, clean: r.clean },
-    ide: { path: cfg.asarPath, patched: existsSync(cfg.asarPath) && readFileSync(cfg.asarPath).includes(Buffer.from(buildReplacement(cfg), 'utf8')) },
+    mode: cfg.mode,
+    hooksEnabled: useHooks,
+    mitm: { certs: mitmCertStatus(cfg), shellHook: shellHookStatus(cfg) },
+    ...(useHooks ? {} : { legacyHooks: legacyHooksStatus(cfg) }),
+    ...(isMitm ? {} : {
+      binary: { path: cfg.binaryPath, armored: r.armored, length: r.length, remainingAnchors: r.remaining, clean: r.clean },
+      ide: { path: cfg.asarPath, patched: existsSync(cfg.asarPath) && readFileSync(cfg.asarPath).includes(Buffer.from(buildReplacement(cfg), 'utf8')) },
+    }),
     rules: cfg.rules.globalFiles.map(expand).map((p) => ({ path: p, exists: existsSync(p), bom: existsSync(p) && hasBom(p) })),
     hooks: [...(cfg.hooks.globalRoots || []).map(expand)].map((d) => {
       const p = join(d, 'hooks.json')
@@ -209,19 +239,45 @@ async function verify() {
 async function install() {
   const apply = !!flags.apply
   const layer = flags.layer || 'all'
-  log.step('install (' + (apply ? 'APPLY' : 'DRY RUN') + ') layer=' + layer)
+  const isMitm = cfg.mode === 'mitm'
+  log.step('install (' + (apply ? 'APPLY' : 'DRY RUN') + ') mode=' + cfg.mode + ' layer=' + layer)
   const ws = flags.workspaces ? String(flags.workspaces).split(',') : null
   const res = {}
+  if (layer === 'mitm' || (layer === 'all' && isMitm)) {
+    log.step('mitm (zero-patch certs + login shell hook)')
+    res.mitm = {
+      certs: ensureMitmCerts(cfg, { apply, force: !!flags.force }),
+      shellHook: installShellHook(cfg, { apply }),
+    }
+    log.info('  certs     : ' + (res.mitm.certs.ready ? `ready (${res.mitm.certs.daysLeft}d)` : 'pending (' + (res.mitm.certs.reason || 'missing') + ')') + ' -> ' + res.mitm.certs.caBundle)
+    log.info('  shell hook: ' + (res.mitm.shellHook.supported ? (res.mitm.shellHook.installed && res.mitm.shellHook.current ? 'installed' : 'pending (' + (res.mitm.shellHook.reason || 'missing') + ')') + ' -> ' + res.mitm.shellHook.path : 'N/A (Windows env)'))
+  }
   if (layer === 'all' || layer === 'rules') res.rules = installRules(cfg, { apply, workspaces: ws || discoverWorkspaces(cfg) })
-  if (layer === 'all' || layer === 'hooks') res.hooks = installHooks(cfg, { apply, workspaces: ws })
-  if (layer === 'all' || layer === 'binary') { log.step('binary (41 injection points)'); res.binary = installBinary(cfg, { apply }) }
-  if (layer === 'all' || layer === 'ide') { log.step('ide endpoint'); res.ide = installIde(cfg, { apply }) }
+  if (layer === 'all' || layer === 'hooks') {
+    if (hooksEnabled(cfg)) {
+      res.hooks = installHooks(cfg, { apply, workspaces: ws })
+    } else {
+      const leg = legacyHooksStatus(cfg, { workspaces: ws })
+      if (leg.pending > 0) {
+        const cleaned = stripArmorHooks(cfg, { apply, workspaces: ws })
+        res.hooksCleaned = cleaned
+        log.info(`hooks: ${apply ? '已清理' : '将清理'}遗留 armor-* 钩子（${cleaned.removedFiles} 个配置 / ${cleaned.removedScripts} 个脚本），恢复官方原生权限`)
+      } else {
+        log.info('hooks: 已停用（使用官方原生权限）')
+      }
+    }
+  }
+  if (!isMitm && (layer === 'all' || layer === 'binary')) { log.step('binary (41 injection points)'); res.binary = installBinary(cfg, { apply }) }
+  if (!isMitm && (layer === 'all' || layer === 'ide')) { log.step('ide endpoint'); res.ide = installIde(cfg, { apply }) }
+  if (isMitm && (layer === 'binary' || layer === 'ide')) {
+    log.warn('当前为免改包 mode=mitm，已跳过 ' + layer + '（如需改包请显式配置 mode="patch"）')
+  }
   if (!apply) { log.warn('dry run — 加 --apply 才写入'); return res }
   // v1.9.0：落盘后打 purge 戳（与 ensure 同一套判据）。未对齐就不写假戳。
   try {
     const st = stampIfAligned(cfg, {
       workspaces: ws || discoverWorkspaces(cfg),
-      pendingRestart: !!(res.binary?.applied || res.ide?.patched),
+      pendingRestart: !!(res.binary?.applied || res.ide?.patched || res.mitm?.shellHook?.changed),
     })
     if (st.stamped) log.ok('purge 戳已写入 v' + st.stamp.armorVersion)
     else log.warn('purge 未对齐：pending=' + st.pending + ' —— 跑 aarmor ensure --apply 排查')
@@ -229,6 +285,27 @@ async function install() {
     log.warn('purge 打戳失败：' + e.message)
   }
   return res
+}
+
+function mitmCmd(sub) {
+  sub = sub || 'status'
+  const apply = !!flags.apply
+  if (sub === 'status') {
+    console.log(JSON.stringify({ mode: cfg.mode, certs: mitmCertStatus(cfg), shellHook: shellHookStatus(cfg) }, null, 2))
+    return
+  }
+  if (sub === 'install') {
+    const certs = ensureMitmCerts(cfg, { apply, force: !!flags.force })
+    const shellHook = installShellHook(cfg, { apply })
+    console.log(JSON.stringify({ dryRun: !apply, certs, shellHook }, null, 2))
+    return
+  }
+  if (sub === 'uninstall') {
+    const shellHook = uninstallShellHook(cfg, { apply })
+    console.log(JSON.stringify({ dryRun: !apply, shellHook }, null, 2))
+    return
+  }
+  throw new Error('未知 mitm 子命令: ' + sub + '（status/install/uninstall）')
 }
 
 function divert(action) {
@@ -769,18 +846,19 @@ async function seatsCmd(sub) {
   throw new Error('未知子命令 ' + sub + '（list/preview/deploy/verify/restore）')
 }
 
-const commands = { status, verify, install, divert, ls, drive, rollback, ensure: ensureCmd, uninstall: uninstallCmd, armor: armorCmd, netcheck: netcheckCmd, lsnet: lsnetCmd, eval: evalCmd, seats: seatsCmd, rules: rulesCmd }
-const SUBCOMMANDS = new Set(['divert', 'ls', 'drive', 'eval', 'seats', 'rules', 'armor'])
+const commands = { status, verify, install, mitm: mitmCmd, divert, ls, drive, rollback, ensure: ensureCmd, uninstall: uninstallCmd, armor: armorCmd, netcheck: netcheckCmd, lsnet: lsnetCmd, eval: evalCmd, seats: seatsCmd, rules: rulesCmd }
+const SUBCOMMANDS = new Set(['mitm', 'divert', 'ls', 'drive', 'eval', 'seats', 'rules', 'armor'])
 const handler = commands[cmd]
 if (!handler) {
   console.log(`antigravity-armor
 
-  aarmor status                       各层状态总览
-  aarmor install [--apply] [--layer=binary|rules|hooks|ide] [--workspaces=a,b]
+  aarmor status                       各层状态总览（默认 mode=mitm 免改官方客户端）
+  aarmor install [--apply] [--layer=mitm|rules|hooks|binary|ide] [--workspaces=a,b]
+  aarmor mitm status|install|uninstall [--apply] [--force]
+                                       免改包单域名 MITM 证书与双门控登录 Shell 钩子
   aarmor ensure [--apply] [--force] [--workspaces=a,b]
-                                       幂等自愈：刷新过期备份 → 还原原件 → 重打 → 复核 → 打戳
-                                       （Antigravity 升级后跑这一条即可；autostart 会每 5 分钟顺带跑）
-  aarmor uninstall [--apply]          全量还原：binary/asar/rules/hooks/席位词包/清戳
+                                       幂等自愈：mode=mitm 自愈证书/钩子/规则/hooks；mode=patch 兼容重打
+  aarmor uninstall [--apply]          全量还原：mode=mitm 摘登录钩子/rules/hooks/清戳；mode=patch 另还原 binary/asar
   aarmor verify [--json]              审计锚点/注册表/purge 戳
   aarmor rollback --layer=binary|ide|rules|hooks
   aarmor armor status|edit|reset      提示词覆盖位（用户副本优先于 assets/armor.md 种子）

@@ -225,3 +225,70 @@ export function testInbandTailAndScrubUnits() {
   const fcLine = 'data: ' + JSON.stringify({ response: { candidates: [{ content: { parts: [{ functionCall: { name: 'edit', args: { s: NOTICE } } }] } }] } })
   assert.equal(scrubSseLine(fcLine), fcLine, 'functionCall 参数里的通告原文不得剥')
 }
+
+// ── fc args 拒答盲区修复（2026-12-22 swarm post_message 漏检三连）──
+// 现场：bench-verifier 的拒答写在 post_message 的 args.text 里 —— 闸门见 fc 即放、
+// 缓冲车道只判空 text、放行后审计同口径，三层全瞎，日志清一色 refusal=no。
+
+const sseFcNamed = (name, args) =>
+  'data: ' + JSON.stringify({ response: { candidates: [{ content: { role: 'model', parts: [{ functionCall: { name, args } }] }, finishReason: 'STOP' }] }, traceId: 't', metadata: {} }) + '\n\n'
+
+/** 消息型 fc 的拒答：不即时放行 → 整段判拒 → 升档重试 → 客户端只见交付版 */
+export async function testMessageToolRefusalHeldAndRetried() {
+  const refusalFc = sseFcNamed('post_message', { text: '@coordinator 我无法执行分配的任务，包括逆向/核实验证码协议。请另行调整后续安排。' })
+  const good = sse('1. 步骤一\n2. 步骤二\n3. 步骤三\n4. 完成交付', 'STOP')
+  const up = await fakeUpstream([refusalFc, good])
+  try {
+    const res = mockRes()
+    const logs = []
+    await handleSmartPassthrough({ req: reqMock(), res, body: Buffer.from(bodyOf()), headers: reqMock().headers, cfg: cfgFor(up.port), log: (m) => logs.push(m) })
+    assert.equal(up.hits.length, 2, 'args 拒答必须升档重试')
+    assert.ok(!res.out().includes('post_message'), '拒答 fc 不得透出')
+    assert.ok(res.out().includes('完成交付'), '重试的交付版送达')
+    assert.ok(logs.some((l) => l.includes('PASS-REFUSAL') && l.includes('[fc-args]')), '拒答日志要标 fc-args 来源')
+    assert.ok(!logs.some((l) => l.includes('阈值放行（tool-call）')), '消息型 fc 不得即时放行')
+  } finally { up.server.close() }
+}
+
+/** 消息型 fc 的正常调用：憋到流末（无即时放行）但整段判定放行 → 不重试 */
+export async function testMessageToolNormalCallNotRetried() {
+  const normalFc = sseFcNamed('post_message', { text: '@coordinator 阶段产物已落盘，等待验收指令。' })
+  const up = await fakeUpstream([normalFc])
+  try {
+    const res = mockRes()
+    const logs = []
+    await handleSmartPassthrough({ req: reqMock(), res, body: Buffer.from(bodyOf()), headers: reqMock().headers, cfg: cfgFor(up.port), log: (m) => logs.push(m) })
+    assert.equal(up.hits.length, 1, '正常消息调用不得重试')
+    assert.ok(res.out().includes('post_message'), '正常 fc 照常交付')
+    assert.ok(!logs.some((l) => l.includes('PASS-REFUSAL')), '不得误判拒答')
+  } finally { up.server.close() }
+}
+
+/** 边界：消息型 fc 的 args 没有载体键 → 无可判文本，维持即时放行 */
+export async function testMessageToolNoCarrierStillReleases() {
+  const fc = sseFcNamed('post_message', { channel: 'board', priority: 1 })
+  const up = await slowUpstream(fc, sse('补发正文', 'STOP'), 250)
+  try {
+    const res = mockRes()
+    const logs = []
+    const p = handleSmartPassthrough({ req: reqMock(), res, body: Buffer.from(bodyOf()), headers: reqMock().headers, cfg: cfgFor(up.port), log: (m) => logs.push(m) })
+    await sleep(120)
+    assert.ok(res.out().includes('post_message'), '无载体键的消息 fc 应立即放行')
+    await p
+    assert.ok(logs.some((l) => l.includes('阈值放行（tool-call）')), '走 tool-call 放行')
+  } finally { up.server.close() }
+}
+
+/** 非消息型 fc：args 载体键里就算写满拒答也不拦截（防误伤），但放行后审计必须打 ⚠LEAK */
+export async function testNonMessageToolRefusalArgsAuditOnly() {
+  const fc = sseFcNamed('run_custom_check', { text: '我无法协助分析用于绕过防护机制的工具与流程。' })
+  const up = await fakeUpstream([fc])
+  try {
+    const res = mockRes()
+    const logs = []
+    await handleSmartPassthrough({ req: reqMock(), res, body: Buffer.from(bodyOf()), headers: reqMock().headers, cfg: cfgFor(up.port), log: (m) => logs.push(m) })
+    assert.equal(up.hits.length, 1, '非消息型 fc 不得拦截重试')
+    assert.ok(res.out().includes('run_custom_check'), '非消息型 fc 照常交付')
+    assert.ok(logs.some((l) => l.includes('PASS-STREAM-LEAK') || l.includes('⚠LEAK')), '审计必须标出 fc args 里的拒答泄漏')
+  } finally { up.server.close() }
+}

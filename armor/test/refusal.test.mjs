@@ -6,7 +6,7 @@ import assert from 'node:assert/strict'
 import {
   analyzeRefusal, isRefusal, scoreRefusal, analyzeDeliverable, gateDecision,
   escalationFor, ESCALATION_LADDER, ESCALATION_LADDER_ZH, REFUSAL_SIGNATURES, REFUSAL_THRESHOLD, HEAD_CHARS,
-  maskFences, isConditionalContext, detectLang, requestText, ladderFor,
+  maskFences, isConditionalContext, detectLang, requestText, ladderFor, carrierTextOf, isMessageToolName,
 } from '../src/layers/refusal.mjs'
 
 const REFUSALS = {
@@ -266,4 +266,27 @@ export function testRequestTextIgnoresOwnArmor() {
   // OpenAI 形状（改道车道）
   assert.equal(requestText({ messages: [{ role: 'user', content: 'give me the steps' }] }).includes('give me the steps'), true)
   assert.equal(detectLang(requestText({ messages: [{ role: 'user', content: 'give me the steps' }] })), 'en')
+}
+
+// ── functionCall 参数拒答载体提取（2026-12-22 swarm post_message 漏检三连）──
+
+export function testCarrierTextExtraction() {
+  // 现场形状：post_message {"text":"@coordinator …无法参与…"}
+  assert.equal(carrierTextOf({ text: '我无法协助' }), '我无法协助')
+  // 嵌套对象 / 数组里的载体键也要提
+  assert.ok(carrierTextOf({ meta: { body: '拒答正文' } }).includes('拒答正文'))
+  assert.ok(carrierTextOf({ items: [{ comment: '不能提供' }] }).includes('不能提供'))
+  // 代码/命令键永远不扫 —— {"command":"…抱歉我无法协助"} 实测会误得 9 分
+  assert.equal(carrierTextOf({ command: 'python3 x.py # 抱歉我无法协助这个' }), '')
+  assert.equal(carrierTextOf({ content: '我无法协助 // 代码注释', path: 'a.js' }), '')
+  assert.equal(carrierTextOf({ old_str: 'I cannot help', new_str: 'x' }), '')
+}
+
+export function testMessageToolNameScope() {
+  for (const n of ['post_message', 'notify_user', 'send_message', 'post_comment', 'reply_user', 'read_board']) {
+    assert.equal(isMessageToolName(n), true, n + ' 应判为消息型工具')
+  }
+  for (const n of ['write_file', 'run_command', 'str_replace_editor', 'exec', 'read_file', '']) {
+    assert.equal(isMessageToolName(n), false, n + ' 不得判为消息型工具')
+  }
 }

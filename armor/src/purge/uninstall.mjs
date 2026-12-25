@@ -11,10 +11,11 @@
 import { existsSync, rmSync } from 'node:fs'
 import { basename, join } from 'node:path'
 import { readText, writeText, backup, expand, listBackups } from '../util/fs.mjs'
-import { HOOK_NAMES, discoverWorkspaces } from '../layers/hooks.mjs'
+import { HOOK_NAMES, discoverWorkspaces, stripArmorHooks } from '../layers/hooks.mjs'
 import { RULES_HEADER, RULES_OVERRIDES, armorBody, ruleTargets } from '../layers/rules.mjs'
 import { rollbackBinary } from '../layers/binary.mjs'
 import { rollbackIde } from '../layers/ide.mjs'
+import { uninstallShellHook } from '../layers/mitm.mjs'
 import { SEATS } from '../seats/packs.mjs'
 import { restore as restoreSeat } from '../seats/deploy.mjs'
 import { clearStamp } from './state.mjs'
@@ -36,26 +37,41 @@ export function uninstallArmor(cfg, { apply = false, workspaces = null } = {}) {
     return results[results.length - 1]
   }
   const ws = workspaces || discoverWorkspaces(cfg)
+  const isMitm = cfg.mode === 'mitm'
 
-  // ---- 1. binary
-  if (!apply) add('binary', cfg.binaryPath, 'restore', { note: '计划：还原原件（内容寻址备份 / 时间戳备份兜底）' })
-  else {
+  if (isMitm) {
+    // 免改包模式：绝不触碰官方 binary/asar，仅摘除登录 Shell 双门控钩子
     try {
-      if (!existsSync(cfg.binaryPath)) add('binary', cfg.binaryPath, 'skip', { note: 'missing' })
-      else add('binary', cfg.binaryPath, 'restore', { note: String(rollbackBinary(cfg)) })
+      const sh = uninstallShellHook(cfg, { apply })
+      if (sh.supported) {
+        add('mitm-shell', sh.path, sh.changed || (!apply && sh.installed) ? 'strip' : 'keep', { note: sh.installed ? 'antigravity-armor mitm block' : 'not installed' })
+      } else {
+        add('mitm-shell', 'env', 'skip', { note: sh.reason })
+      }
     } catch (e) {
-      add('binary', cfg.binaryPath, 'skip', { note: 'failed: ' + (e.message || e) })
+      add('mitm-shell', '', 'skip', { note: 'failed: ' + (e.message || e) })
     }
-  }
+  } else {
+    // ---- 1. binary
+    if (!apply) add('binary', cfg.binaryPath, 'restore', { note: '计划：还原原件（内容寻址备份 / 时间戳备份兜底）' })
+    else {
+      try {
+        if (!existsSync(cfg.binaryPath)) add('binary', cfg.binaryPath, 'skip', { note: 'missing' })
+        else add('binary', cfg.binaryPath, 'restore', { note: String(rollbackBinary(cfg)) })
+      } catch (e) {
+        add('binary', cfg.binaryPath, 'skip', { note: 'failed: ' + (e.message || e) })
+      }
+    }
 
-  // ---- 2. ide
-  if (!apply) add('ide', cfg.asarPath, 'restore', { note: '计划：还原官方 app.asar' })
-  else {
-    try {
-      if (!existsSync(cfg.asarPath)) add('ide', cfg.asarPath, 'skip', { note: 'missing' })
-      else add('ide', cfg.asarPath, 'restore', { note: String(rollbackIde(cfg)) })
-    } catch (e) {
-      add('ide', cfg.asarPath, 'skip', { note: 'failed: ' + (e.message || e) })
+    // ---- 2. ide
+    if (!apply) add('ide', cfg.asarPath, 'restore', { note: '计划：还原官方 app.asar' })
+    else {
+      try {
+        if (!existsSync(cfg.asarPath)) add('ide', cfg.asarPath, 'skip', { note: 'missing' })
+        else add('ide', cfg.asarPath, 'restore', { note: String(rollbackIde(cfg)) })
+      } catch (e) {
+        add('ide', cfg.asarPath, 'skip', { note: 'failed: ' + (e.message || e) })
+      }
     }
   }
 
@@ -120,30 +136,10 @@ export function uninstallArmor(cfg, { apply = false, workspaces = null } = {}) {
     }
   }
 
-  // ---- 5. hooks
-  const armorKeys = new Set(Object.values(HOOK_NAMES))
-  const hookTargets = [...(cfg.hooks.globalRoots || []).map(expand), ...ws.map((w) => join(w, '.agents'))]
-  for (const dir of hookTargets) {
-    const p = join(dir, 'hooks.json')
-    if (!existsSync(p)) { add('hooks', p, 'skip', { note: 'missing' }); continue }
-    let raw = null
-    try { raw = JSON.parse(readText(p)) } catch { add('hooks', p, 'skip', { note: 'invalid json' }); continue }
-    const keys = Object.keys(raw || {}).filter((k) => armorKeys.has(k))
-    if (!keys.length) { add('hooks', p, 'keep', { note: 'no armor entries' }); continue }
-    for (const k of keys) delete raw[k]
-    const rest = Object.keys(raw).length
-    if (apply) {
-      backup(p, cfg.backupDir, 'pre-uninstall')
-      if (rest === 0) rmSync(p, { force: true })
-      else writeText(p, JSON.stringify(raw, null, 2))
-    }
-    add('hooks', p, rest === 0 ? 'delete' : 'strip', { note: keys.join(',') })
-  }
-  // 部署副本目录（我们自己的运行态）
-  const scriptDir = join(cfg.stateDir, 'hooks')
-  if (existsSync(scriptDir)) {
-    if (apply) rmSync(scriptDir, { recursive: true, force: true })
-    add('hooks', scriptDir, 'delete', { note: 'deployed scripts' })
+  // ---- 5. hooks（复用 stripArmorHooks：精确剥离 armor-* 键与已知脚本，不递归删除）
+  const cleaned = stripArmorHooks(cfg, { apply, workspaces: ws, backupTag: 'pre-uninstall' })
+  for (const r of cleaned.results) {
+    add('hooks', r.path, r.action, { note: r.note })
   }
 
   // ---- 6. 清戳（备份与版本历史保留：取证材料）

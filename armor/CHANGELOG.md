@@ -1,5 +1,17 @@
 # Changelog
 
+## Unreleased
+
+- **`functionCall.args` 拒答盲区修复**（2026-12-22）：swarm 场景（`post_message` 等消息型工具）的拒答
+  写在工具参数里而非 text part —— 流式闸门见 fc 即放、缓冲车道只判空 text、放行后审计同口径，三层全漏，
+  日志清一色 `refusal=no`（实测三连拒答零识别）。现在：
+  - 消息型工具名（`FC_MESSAGE_TOOL`）args 的载体键（text/message/body/comment/summary/reply/note）
+    进入闸门判定：流式不再即时放行（`fcHold` 憋到流末），缓冲车道 `eff` 并入 `fcCarrier`，
+    `PASS-REFUSAL` 行带 `[fc-args]` 标记；SM 车道 `geminiOnce` 同口径补齐。
+  - 所有 fc 的载体键值进放行后泄漏审计（`fcAudit`）—— 非消息型工具不拦截但漏了会打 `⚠LEAK`。
+  - 刻意不扫：`content`/`command`/`code`/`old_str` 等代码键与嵌在 shell 命令里的散文（误伤面太大）。
+  - 新增 `carrierTextOf`/`isMessageToolName`（refusal.mjs）；`extractSseText` 输出 `fcCarrier`/`fcAudit`。
+
 ## Unreleased（2026-11-17 ~ 2026-11-28）
 
 基于 `v1.9.0` 之后的聚合仓库演进（截至提交 `a8b9970`）：

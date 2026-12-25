@@ -258,3 +258,26 @@ export async function testArmorOverrideTakesPrecedence() {
   assert.equal(armorBody(cfg).trim(), 'SEED V2')
   assert.equal(armorStatus(cfg).customized, false)
 }
+
+export async function testEnsurePreservesExternalAsarPatchWhenIdeAlreadyPatched() {
+  const { cfg } = makeCfg()
+  await ensureArmor(cfg, { apply: true, workspaces: [] })
+  const patchedBefore = read(cfg.asarPath)
+  assert.equal(patchedBefore.includes(buildReplacement(cfg)), true)
+
+  // 模拟 capsule / i18n 等正交补丁重包 app.asar（保留 L4 端点补丁，仅新增外部内容导致 rev 变更）
+  const repacked = patchedBefore + '\n// CAPSULE-V2-MARKER\n'
+  writeFileSync(cfg.asarPath, repacked)
+  const expectedRev = revOf(cfg.asarPath)
+
+  const dry = await ensureArmor(cfg, { apply: false, workspaces: [] })
+  assert.ok(dry.notes.some((n) => n.includes('不会回滚 app.asar')), dry.notes.join(' | '))
+
+  const r = await ensureArmor(cfg, { apply: true, workspaces: [] })
+  assert.equal(r.ok, true, r.notes.join(' | '))
+  assert.equal(read(cfg.asarPath).includes('CAPSULE-V2-MARKER'), true, '严禁回滚覆盖外部正交补丁')
+  assert.equal(revOf(cfg.asarPath), expectedRev)
+  const stamp = readAppliedStamp(cfg)
+  assert.equal(stamp.revs.ide, expectedRev)
+  assert.equal(purgeSummary(cfg, { workspaces: [] }).aligned, true)
+}

@@ -16,7 +16,7 @@ export function parseFlag(cmdline, flag) {
 }
 
 /** 由命令行列表归纳出可读结论（纯函数，便于测试） */
-export function summarizeLs(cmds, divertPort) {
+export function summarizeLs(cmds, divertPort, { mode = 'patch' } = {}) {
   const entries = cmds.map((c) => {
     const endpoint = parseFlag(c, '--cloud_code_endpoint')
     return {
@@ -26,13 +26,19 @@ export function summarizeLs(cmds, divertPort) {
     }
   })
   const via = entries.filter((e) => e.viaDivert).length
-  const summary = !entries.length ? 'down（没有 language_server 进程）'
-    : 'running ×' + entries.length + (via ? '，其中 ' + via + ' 个指向 divert' : '（未指向 divert —— L4 补丁可能已被覆盖）')
+  let summary
+  if (!entries.length) {
+    summary = 'down（没有 language_server 进程）'
+  } else if (mode === 'mitm') {
+    summary = 'running ×' + entries.length + '（免改包 MITM 模式，由 HTTPS_PROXY 导流）'
+  } else {
+    summary = 'running ×' + entries.length + (via ? '，其中 ' + via + ' 个指向 divert' : '（未指向 divert —— L4 补丁可能已被覆盖）')
+  }
   return { count: entries.length, viaDivert: via, entries, summary }
 }
 
 /** 真探：查在跑的 language_server。macOS/Linux 用 ps，Windows 用 PowerShell。 */
-export function probeLanguageServers(divertPort) {
+export function probeLanguageServers(divertPort, opts = {}) {
   if (process.platform !== 'win32') {
     let out = ''
     try {
@@ -42,7 +48,7 @@ export function probeLanguageServers(divertPort) {
     if (!out.trim()) return { count: 0, viaDivert: 0, entries: [], summary: '未探到（进程查询失败）' }
     const cmds = out.split('\n').map((s) => s.trim())
       .filter((s) => /(^|\/)language_server(?:\s|$)/.test(s))
-    return summarizeLs(cmds, divertPort)
+    return summarizeLs(cmds, divertPort, opts)
   }
   const ps = 'Get-CimInstance Win32_Process -Filter "Name=\'language_server.exe\'" | '
     + 'ForEach-Object { $_.CommandLine }'
@@ -53,5 +59,5 @@ export function probeLanguageServers(divertPort) {
   } catch { /* 探测失败按「不可知」处理，不伪装成 down */ }
   const cmds = out.split(/\r?\n/).map((s) => s.trim()).filter(Boolean)
   if (!cmds.length && !out.trim()) return { count: 0, viaDivert: 0, entries: [], summary: '未探到（进程查询失败）' }
-  return summarizeLs(cmds, divertPort)
+  return summarizeLs(cmds, divertPort, opts)
 }

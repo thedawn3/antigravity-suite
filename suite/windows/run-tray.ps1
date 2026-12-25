@@ -1,9 +1,9 @@
-# Antigravity Suite（Windows 托盘版）
+﻿# Antigravity Suite（Windows 托盘版）
 #
-# 与 macOS 版功能对齐：状态灯 / 最近事件 / 启动与还原装甲 / 汉化 / 打开日志。
+# 与 macOS 版功能对齐：状态灯 / 最近事件 / 启动与还原装甲 / 打开日志。
 # 差异：Windows 版**不发系统通知**（按需求），只在托盘图标与菜单里反映状态。
 #
-# 依赖：PowerShell 5.1+（Windows 自带）、Node.js（装甲）、Python（本地化，可选）。
+# 依赖：PowerShell 5.1+（Windows 自带）、Node.js（装甲）。
 # 用法：把 build\windows-dist 整个目录拷到 Windows，双击 run-tray.cmd。
 
 Add-Type -AssemblyName System.Windows.Forms
@@ -12,7 +12,6 @@ Add-Type -AssemblyName System.Drawing
 $ErrorActionPreference = 'Continue'
 $Root   = Split-Path -Parent $MyInvocation.MyCommand.Path
 $Armor  = if ($env:ARMOR_ROOT) { $env:ARMOR_ROOT } elseif (Test-Path "$Root\armor\armor-mac.sh") { "$Root\armor" } else { "" }
-$I18n   = if ($env:I18N_ROOT)  { $env:I18N_ROOT }  elseif (Test-Path "$Root\i18n\patch_app.py") { "$Root\i18n" } else { "" }
 $LogPath = if ($Armor) { Join-Path $Armor 'state\logs\divert.log' } else { '' }
 
 function Get-LastEvents([int]$n = 8) {
@@ -52,11 +51,6 @@ $miArmor.add_Click({
     if ($r -eq 'Yes') {
         Start-Process -FilePath 'node' -ArgumentList "`"$Armor\src\cli.mjs`" install --apply" -WorkingDirectory $Armor -NoNewWindow
     }
-})
-
-$miI18n = $menu.Items.Add('中文汉化')
-$miI18n.add_Click({
-    Start-Process -FilePath 'python' -ArgumentList "`"$I18n\patch_app.py`" patch -f" -WorkingDirectory $I18n -NoNewWindow
 })
 
 $miLog = $menu.Items.Add('打开日志')

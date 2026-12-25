@@ -1,7 +1,8 @@
-# antigravity-armor 使用说明（v1.9.0）
+# antigravity-armor 使用说明（v1.9.0+ / 免改包 MITM 默认模式）
 
 > 面向本机操作者：怎么装、怎么看状态、升级后怎么自愈、出问题怎么定案。
-> 深层原理与实测证据在 `README.md`；本次改造的映射表在 `docs/PURGE-REFIT.md`。
+> **默认模式已切换为 `mode: "mitm"`（免改官方客户端）**：不改 `/Applications/Antigravity.app`、`app.asar` 或 `language_server`，不装系统钥匙串 CA；通过 `~/.aarmor/mitm/ca-bundle.pem`（`SSL_CERT_FILE`）+ `~/.zprofile` 双门控（仅在官方 `ANTIGRAVITY_RESOLVING_ENVIRONMENT=1` 且 `:50100` 存活时导出 `HTTPS_PROXY`）实现单域名 `daily-cloudcode-pa.googleapis.com` 选择性 MITM。免改包模式下默认 `hooks.enabled: false`（停用并自动清理遗留 `armor-*` 钩子，恢复官方原生权限选择器并省去每轮 4 个子进程开销）。官方自动更新无需任何操作。macOS 快捷入口：`./armor-mac.sh armor|status|restore|open`。
+> 深层原理与实测证据在 `README.md`；旧改包状态机映射表在 `docs/PURGE-REFIT.md`（仅 `mode: "patch"` 使用）。
 
 ---
 
@@ -61,7 +62,7 @@ Antigravity IDE ──spawn──> language_server.exe ──┐
 ```powershell
 cd <repo>/armor
 
-node test/run.mjs                     # 347 条单测，零依赖
+node test/run.mjs                     # 372 条单测，零依赖
 node src/cli.mjs install              # dry-run：看清 block/sentence/fixed/line 各改几处
 node src/cli.mjs install --apply      # 落盘（自动备份到 state/backup + state/purge/host-backups）
 node src/cli.mjs ensure --apply       # 复核并打戳（首次也会补齐扫尾）
@@ -295,7 +296,7 @@ node src/cli.mjs armor reset    # 丢弃副本，回到 assets/armor.md
 ## 13. 测试与验证口径
 
 ```powershell
-node test/run.mjs                                    # 337 条，零依赖
+node test/run.mjs                                    # 372 条，零依赖
 node scripts/run-one.mjs gemini-retry.test.mjs <testName>   # 单跑一条（带挂死看门狗）
 ```
 

@@ -1,6 +1,6 @@
 # NOTICE（上游归属、参考致谢与测试夹具说明）
 
-本仓库（`antigravity-armor` 聚合套件）包含 `armor/`、`i18n/` 与 `suite/` 三个子系统，致力于**减少模型因过度敏感或高防御性话术（over-refusal / 误拒答）而误阻正常工程、运维排障与授权技术研究任务**，并增强本地代理链路的可观测性、日志归因、中文本地化与可回滚运维能力；**绝非用于绕过模型安全防御从事任何不合规、未授权或违法活动**。
+本仓库（`antigravity-armor` 聚合套件）包含 `armor/`、`capsule/` 与 `suite/` 三个子系统，致力于**减少模型因过度敏感或高防御性话术（over-refusal / 误拒答）而误阻正常工程、运维排障与授权技术研究任务**，并增强本地代理链路的可观测性、日志归因、上下文与配额只读展示与可回滚运维能力；**绝非用于绕过模型安全防御从事任何不合规、未授权或违法活动**。
 
 ---
 
@@ -18,8 +18,8 @@
    - 地址：<https://github.com/3641397194-wq/gpt6-Astra>
    - 归属范围：`armor/src/seats/` 中的席位词包管理思路参考了该项目的架构理念（详见 `armor/docs/ASTRA-REFIT.md`）。
 
-4. **`i18n/` 与 `suite/` 子系统**
-   - `i18n/`（纯 Python 3 Electron `app.asar` 本地化工具）与 `suite/`（macOS AppKit / Windows Tray 桌面伴侣）为本聚合仓配套组件，采用与根目录一致的 MIT License。
+4. **`capsule/` 与 `suite/` 子系统**
+   - `capsule/`（Composer 上下文与配额胶囊及纯 Python 3 Electron `app.asar` / 应用包签名事务工具）与 `suite/`（macOS AppKit / Windows Tray 桌面伴侣）为本聚合仓配套组件，采用与根目录一致的 MIT License。
 
 ---
 

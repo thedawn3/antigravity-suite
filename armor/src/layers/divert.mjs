@@ -4,14 +4,171 @@
 //  - 可选 sameModel：同模型重采样重试（不换模型、不接第三方端点）
 import http from 'node:http'
 import https from 'node:https'
+import net from 'node:net'
+import tls from 'node:tls'
 import { URL } from 'node:url'
-import { mkdirSync } from 'node:fs'
+import { mkdirSync, statSync } from 'node:fs'
 import { join } from 'node:path'
 import { createDetailLogger, createRotatingLogger, pruneCaptures } from '../rotlog.mjs'
 import { log } from '../log.mjs'
 import { describeToken, tokenLine } from '../diag/token.mjs'
 import { probeToken, tokenInfoLine } from '../diag/tokeninfo.mjs'
 import { handleSameModel, handleSmartPassthrough, setOwnArmorSources, collectOwnArmorSources, SAFE_DELIVERABLE_DIRECTIVE } from './gemini-retry.mjs'
+import { loadMitmTlsCredentials, resolveMitmPaths } from './mitm.mjs'
+
+let crashReporter = null
+let crashGuardsInstalled = false
+
+/** 证书按 leaf.crt mtimeMs 节流热加载（5s 间隔），后建或续签证书无需重启 divert。 */
+function createMitmCredLoader(cfg, explicitMitm) {
+  if (explicitMitm === false) return { get: () => null, initialHosts: [] }
+  if (explicitMitm && typeof explicitMitm === 'object') {
+    const hosts = explicitMitm.hosts instanceof Set
+      ? explicitMitm.hosts
+      : new Set(Array.isArray(explicitMitm.hosts) ? explicitMitm.hosts : [])
+    const normalized = { key: explicitMitm.key, cert: explicitMitm.cert, hosts }
+    return { get: () => normalized, initialHosts: [...hosts] }
+  }
+  const enabled = cfg.mode === 'mitm' || cfg.mitm?.enabled !== false
+  if (!enabled) return { get: () => null, initialHosts: [] }
+  const { leafCert } = resolveMitmPaths(cfg)
+  let cache = { mtimeMs: -1, checkedAt: 0, creds: loadMitmTlsCredentials(cfg) }
+  if (cache.creds) {
+    try { cache.mtimeMs = statSync(leafCert).mtimeMs } catch {}
+  }
+  const get = () => {
+    const now = Date.now()
+    if (cache.creds && now - cache.checkedAt < 5000) return cache.creds
+    cache.checkedAt = now
+    try {
+      const mtimeMs = statSync(leafCert).mtimeMs
+      if (!cache.creds || mtimeMs !== cache.mtimeMs) {
+        const next = loadMitmTlsCredentials(cfg)
+        if (next) {
+          cache.creds = next
+          cache.mtimeMs = mtimeMs
+        }
+      }
+    } catch {
+      cache.creds = null
+      cache.mtimeMs = -1
+    }
+    return cache.creds
+  }
+  return { get, initialHosts: cache.creds ? [...cache.creds.hosts] : [] }
+}
+
+/** 判断代理 URL 是否指向 divert 自身监听端口（防止自循环死锁）。 */
+export function isSelfProxyUrl(rawUrl, listenPort) {
+  if (!rawUrl) return false
+  try {
+    const u = new URL(String(rawUrl).includes('://') ? String(rawUrl) : `http://${rawUrl}`)
+    const h = u.hostname.replace(/^\[|\]$/g, '').toLowerCase()
+    const p = Number(u.port || (u.protocol === 'https:' ? 443 : 80))
+    return (h === '127.0.0.1' || h === 'localhost' || h === '::1') && p === Number(listenPort)
+  } catch {
+    return false
+  }
+}
+
+/** 清理指向自身的代理环境变量，避免从 Antigravity 内部重启 divert 时自循环。 */
+export function sanitizeSelfProxyEnv(listenPort, say = () => {}) {
+  const removed = []
+  for (const k of ['HTTPS_PROXY', 'https_proxy', 'HTTP_PROXY', 'http_proxy', 'ALL_PROXY', 'all_proxy']) {
+    if (isSelfProxyUrl(process.env[k], listenPort)) {
+      delete process.env[k]
+      removed.push(k)
+    }
+  }
+  if (removed.length) say('MITM-ENV 已剔除自循环代理变量: ' + removed.join(','))
+  return removed
+}
+
+function parseConnectTarget(rawTarget) {
+  const s = String(rawTarget || '').trim()
+  if (s.startsWith('[')) {
+    const end = s.indexOf(']')
+    if (end !== -1) {
+      const host = s.slice(1, end)
+      const portStr = s.slice(end + 1).replace(/^:/, '')
+      return { host, port: Number(portStr) || 443 }
+    }
+  }
+  const idx = s.lastIndexOf(':')
+  if (idx === -1) return { host: s, port: 443 }
+  return { host: s.slice(0, idx), port: Number(s.slice(idx + 1)) || 443 }
+}
+
+/** 通过可选外部 HTTP 代理发起透明 CONNECT 隧道；未配置时直接 TCP 连接目标。 */
+function openTunnel({ host, port, upstreamProxy, listenPort, onReady, onError }) {
+  if (upstreamProxy && !isSelfProxyUrl(upstreamProxy, listenPort)) {
+    let pu
+    try {
+      pu = new URL(upstreamProxy.includes('://') ? upstreamProxy : `http://${upstreamProxy}`)
+    } catch {
+      pu = null
+    }
+    if (pu) {
+      const pPort = Number(pu.port || (pu.protocol === 'https:' ? 443 : 80))
+      const up = net.connect({ host: pu.hostname, port: pPort })
+      let settled = false
+      const fail = (err) => {
+        if (settled) return
+        settled = true
+        try { up.destroy() } catch {}
+        onError(err)
+      }
+      up.setTimeout(15000, () => fail(new Error('upstream-proxy-connect-timeout')))
+      up.on('error', fail)
+      up.once('connect', () => {
+        const auth = (pu.username || pu.password)
+          ? `Proxy-Authorization: Basic ${Buffer.from(`${decodeURIComponent(pu.username)}:${decodeURIComponent(pu.password)}`).toString('base64')}\r\n`
+          : ''
+        up.write(`CONNECT ${host}:${port} HTTP/1.1\r\nHost: ${host}:${port}\r\n${auth}\r\n`)
+        let buf = Buffer.alloc(0)
+        const onData = (chunk) => {
+          buf = Buffer.concat([buf, chunk])
+          const sep = buf.indexOf('\r\n\r\n')
+          if (sep === -1) {
+            if (buf.length > 16384) fail(new Error('upstream-proxy-header-too-large'))
+            return
+          }
+          up.removeListener('data', onData)
+          const statusLine = buf.subarray(0, sep).toString('latin1').split('\r\n')[0] || ''
+          if (!/\s200\b/.test(statusLine)) {
+            fail(new Error('upstream-proxy-rejected: ' + statusLine))
+            return
+          }
+          settled = true
+          up.setTimeout(0)
+          const extra = buf.subarray(sep + 4)
+          onReady(up, extra)
+        }
+        up.on('data', onData)
+      })
+      return up
+    }
+  }
+  const up = net.connect({ host, port })
+  let settled = false
+  up.setTimeout(15000, () => {
+    if (settled) return
+    settled = true
+    try { up.destroy() } catch {}
+    onError(new Error('tunnel-connect-timeout'))
+  })
+  up.on('error', (err) => {
+    if (settled) return
+    settled = true
+    onError(err)
+  })
+  up.once('connect', () => {
+    settled = true
+    up.setTimeout(0)
+    onReady(up, null)
+  })
+  return up
+}
 
 /** 剥掉等长替换留下的填充前缀（`/appppppppppppppppp → /`）。
  *  旧写法 `^\/ap+` 有两个坑（v1.7.3 修）：
@@ -110,6 +267,11 @@ export function createDivertServer(cfg, opts = {}) {
   if (typeof maintTimer.unref === 'function') maintTimer.unref()
   installCrashGuards(say)
 
+  const listenPort = Number(opts.port || cfg.divert.port || 50100)
+  // 免改包单域名 TLS MITM 凭证：测试可经 opts.mitm 注入；默认按 mtimeMs 节流热加载
+  const mitmLoader = createMitmCredLoader(cfg, opts.mitm)
+  const upstreamProxy = opts.upstreamProxy ?? cfg.divert.upstreamProxy ?? process.env.AARMOR_UPSTREAM_PROXY ?? ''
+
   const server = http.createServer((req, res) => {
     const chunks = []
     // 必须先消费请求体（v1.7.0 修复）：Node 的 IncomingMessage 是暂停流，
@@ -166,9 +328,18 @@ export function createDivertServer(cfg, opts = {}) {
       }
       const u = new URL(routeUpstream(req.url))
       const mod = u.protocol === 'http:' ? http : https
-      const headers = { ...req.headers }
-      delete headers.host; delete headers['content-length']
-      const preq = mod.request({ host: u.hostname, port: u.port || (u.protocol === 'http:' ? 80 : 443), method: req.method, path: req.url, headers: { ...headers, host: u.hostname, 'content-length': body.length } }, (pres) => {
+      const DROP_RELAY_HEADERS = new Set(['host', 'connection', 'keep-alive', 'proxy-connection', 'transfer-encoding', 'upgrade', 'http2-settings', 'te', 'content-length'])
+      const headers = {}
+      for (const [k, v] of Object.entries(req.headers || {})) {
+        const lk = k.toLowerCase()
+        if (lk.startsWith(':') || DROP_RELAY_HEADERS.has(lk)) continue
+        headers[lk] = v
+      }
+      headers.host = u.hostname
+      if (body.length > 0 || !['GET', 'HEAD', 'OPTIONS', 'DELETE'].includes(String(req.method || '').toUpperCase())) {
+        headers['content-length'] = body.length
+      }
+      const preq = mod.request({ host: u.hostname, port: u.port || (u.protocol === 'http:' ? 80 : 443), method: req.method, path: req.url, headers }, (pres) => {
         // v1.7.6：这条回退分支是**账号接口**（loadCodeAssist / ListExperiments / onboardUser …）的必经之路，
         // 以前转发完一个字都不记 —— 于是「账号一直在 401」在 divert 日志里完全隐形（实测 09:03–11:29 全空），
         // 只能靠 IDE 自己的日志才发现。与「divert 全绿但代理已死」属于同一类盲点，必须记。
@@ -195,12 +366,75 @@ export function createDivertServer(cfg, opts = {}) {
       preq.end(body)
     })
   })
-  return { server, upstream }
+
+  // 同端口 CONNECT 处理：仅对 mitmHosts 内的目标域名做 TLS 终结并复用上方 HTTP 处理链，
+  // 其余域名（OAuth、GitHub、MCP、遥测等）零解密透明 TCP 隧道转发。
+  server.on('connect', (req, clientSock, head) => {
+    const { host, port: targetPort } = parseConnectTarget(req.url)
+    const lh = host.replace(/^\[|\]$/g, '').toLowerCase()
+    if ((lh === '127.0.0.1' || lh === 'localhost' || lh === '::1') && targetPort === listenPort) {
+      say('CONNECT-LOOP ' + req.url)
+      try { clientSock.write('HTTP/1.1 508 Loop Detected\r\n\r\n') } catch {}
+      clientSock.destroy()
+      return
+    }
+    const mitmCreds = mitmLoader.get()
+    if (mitmCreds && mitmCreds.hosts.has(host)) {
+      clientSock.on('error', () => {})
+      try { clientSock.write('HTTP/1.1 200 Connection Established\r\n\r\n') } catch { clientSock.destroy(); return }
+      // 必须在构造 TLSSocket 之前将首包字节退回明文 TCP Socket，避免 ClientHello 丢失
+      if (head && head.length) clientSock.unshift(head)
+      const tlsSock = new tls.TLSSocket(clientSock, {
+        isServer: true,
+        key: mitmCreds.key,
+        cert: mitmCreds.cert,
+        ALPNProtocols: ['http/1.1'],
+      })
+      tlsSock.on('error', (e) => {
+        say('MITM-TLS-ERR ' + host + ' ' + (e.message || e))
+        try { clientSock.destroy() } catch {}
+      })
+      clientSock.on('close', () => { try { tlsSock.destroy() } catch {} })
+      server.emit('connection', tlsSock)
+      return
+    }
+    // 非目标域名：透明 TCP 透传，不解密、不换证
+    const up = openTunnel({
+      host,
+      port: targetPort,
+      upstreamProxy,
+      listenPort,
+      onReady: (sock, extra) => {
+        try { clientSock.write('HTTP/1.1 200 Connection Established\r\n\r\n') } catch { sock.destroy(); return }
+        if (head && head.length) sock.write(head)
+        if (extra && extra.length) clientSock.write(extra)
+        sock.pipe(clientSock)
+        clientSock.pipe(sock)
+        sock.on('error', () => { try { clientSock.destroy() } catch {} })
+        clientSock.on('error', () => { try { sock.destroy() } catch {} })
+        sock.on('close', () => { try { clientSock.destroy() } catch {} })
+        clientSock.on('close', () => { try { sock.destroy() } catch {} })
+      },
+      onError: (e) => {
+        say('TUNNEL-ERR ' + host + ':' + targetPort + ' ' + (e.message || e))
+        try { clientSock.write('HTTP/1.1 502 Bad Gateway\r\n\r\n') } catch {}
+        clientSock.destroy()
+      },
+    })
+    clientSock.on('error', () => { try { up.destroy() } catch {} })
+    clientSock.on('close', () => { try { up.destroy() } catch {} })
+  })
+
+  return { server, upstream, mitmHosts: mitmLoader.initialHosts }
 }
 
+/** 进程级单实例异常兜底：重复创建 divert server 只更新 reporter，避免 MaxListenersExceededWarning。 */
 export function installCrashGuards(say) {
+  crashReporter = say
+  if (crashGuardsInstalled) return true
+  crashGuardsInstalled = true
   const report = (tag) => (e) => {
-    try { say(tag + ' ' + ((e && e.stack) || e)) } catch { /* 日志失败也不能死 */ }
+    try { if (crashReporter) crashReporter(tag + ' ' + ((e && e.stack) || e)) } catch { /* 日志失败也不能死 */ }
   }
   process.on('uncaughtException', report('UNCAUGHT'))
   process.on('unhandledRejection', report('UNHANDLED'))
@@ -208,14 +442,16 @@ export function installCrashGuards(say) {
 }
 
 export function startDivert(cfg, opts = {}) {
-  const { server, upstream } = createDivertServer(cfg, opts)
   const port = opts.port || cfg.divert.port
+  sanitizeSelfProxyEnv(port, (m) => log.warn(m))
+  const { server, upstream, mitmHosts } = createDivertServer(cfg, { ...opts, port })
   return new Promise((resolve, reject) => {
     // v1.8.4：listen 失败（EADDRINUSE / EACCES）此前是未捕获异常 —— 进程静默退出，
     // stderr 只有半截堆栈，watchdog 日志里只剩一行「拉起」。挂上 error 后当场定案。
     server.on('error', (e) => reject(e))
     server.listen(port, '127.0.0.1', () => {
-      log.ok('divert listening on 127.0.0.1:' + port + ' -> ' + upstream + (cfg.divert.sameModel ? ' (same-model)' : ' (pass-through)'))
+      const mitmTag = mitmHosts.length ? ', mitm: ' + mitmHosts.join(',') : ''
+      log.ok('divert listening on 127.0.0.1:' + port + ' -> ' + upstream + (cfg.divert.sameModel ? ' (same-model' : ' (pass-through') + mitmTag + ')')
       resolve(server)
     })
   })

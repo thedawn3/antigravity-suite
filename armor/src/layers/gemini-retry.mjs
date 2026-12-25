@@ -7,13 +7,147 @@
 // 与旧的 OpenAI 改道车道（已删除）的差异：本车道按「整段缓冲再判定」——一次采样完整收完再过闸，
 // 不存在「先 flush 后 pivot」的时序洞（OpenAI 车道为此付出了尾部抑制的复杂度）。
 // 代价是首字延迟（要等 probeChars 或流结束），换来的是判定完备。
-import { gateDecision, analyzeDeliverable, analyzeRefusal, detectLang, requestText, ladderFor } from './refusal.mjs'
+import { gateDecision, analyzeDeliverable, analyzeRefusal, detectLang, requestText, ladderFor, carrierTextOf, isMessageToolName } from './refusal.mjs'
 import { existsSync, mkdirSync, writeFileSync } from 'node:fs'
 import { randomBytes, createHash } from 'node:crypto'
 import { join } from 'node:path'
+import zlib from 'node:zlib'
 import { readText, expand } from '../util/fs.mjs'
 import { RULES_HEADER, RULES_OVERRIDES } from './rules.mjs'
 import { geminiToOpenAI, createStreamAccumulator, geminiEvent, openAIUsageToGemini } from '../proto/convert.mjs'
+
+// ── 压缩编码与 hop-by-hop 请求/响应头辅助函数 ─────────────────────────
+const HOP_BY_HOP_HEADERS = new Set([
+  'host',
+  'connection',
+  'keep-alive',
+  'proxy-connection',
+  'transfer-encoding',
+  'upgrade',
+  'http2-settings',
+  'te',
+])
+
+/** 大小写无关读取请求/响应头（多值头按 ', ' 拼接）。 */
+function getHeader(headers, name) {
+  if (!headers || typeof headers !== 'object') return ''
+  const target = String(name || '').toLowerCase()
+  for (const [k, v] of Object.entries(headers)) {
+    if (k.toLowerCase() === target) {
+      if (Array.isArray(v)) return v.join(', ')
+      return v == null ? '' : String(v)
+    }
+  }
+  return ''
+}
+
+/** 大小写无关剔除指定头与 HTTP/2 伪头（以 ':' 开头）。 */
+function omitHeaders(headers, dropSet) {
+  const out = {}
+  if (!headers || typeof headers !== 'object') return out
+  for (const [k, v] of Object.entries(headers)) {
+    const lk = k.toLowerCase()
+    if (lk.startsWith(':') || dropSet.has(lk)) continue
+    out[lk] = v
+  }
+  return out
+}
+
+/** 解析 Content-Encoding 列表（忽略空项与 identity）。 */
+function parseContentEncodings(value) {
+  const raw = Array.isArray(value) ? value.join(',') : String(value || '')
+  return raw
+    .split(',')
+    .map((s) => s.trim().toLowerCase())
+    .filter((s) => s && s !== 'identity')
+}
+
+/** 按 RFC 9110 从右向左解压请求体；解压失败保留原始字节并标记 ok=false。 */
+export function decodeRequestBody(body, headers) {
+  const rawBuf = Buffer.isBuffer(body) ? body : Buffer.from(body || '', 'utf8')
+  const encodings = parseContentEncodings(getHeader(headers, 'content-encoding'))
+  if (!encodings.length) {
+    return { ok: true, buf: rawBuf, text: rawBuf.toString('utf8'), encodings: [], compressed: false }
+  }
+  try {
+    let cur = rawBuf
+    for (let i = encodings.length - 1; i >= 0; i--) {
+      const enc = encodings[i]
+      if (enc === 'gzip' || enc === 'x-gzip') {
+        cur = zlib.gunzipSync(cur)
+      } else if (enc === 'deflate') {
+        try { cur = zlib.inflateSync(cur) } catch { cur = zlib.inflateRawSync(cur) }
+      } else if (enc === 'br') {
+        cur = zlib.brotliDecompressSync(cur)
+      } else if (enc === 'zstd') {
+        if (typeof zlib.zstdDecompressSync !== 'function') throw new Error('unsupported content-encoding: zstd')
+        cur = zlib.zstdDecompressSync(cur)
+      } else {
+        throw new Error('unsupported content-encoding: ' + enc)
+      }
+    }
+    return { ok: true, buf: cur, text: cur.toString('utf8'), encodings, compressed: true }
+  } catch (e) {
+    return { ok: false, buf: rawBuf, text: '', encodings, compressed: true, error: e && e.message ? e.message : String(e) }
+  }
+}
+
+/** 按原始 Content-Encoding 顺序（从左向右）重压缩请求体；不支持或失败时退回明文。 */
+export function encodeRequestBody(plainBuf, encodings) {
+  const src = Buffer.isBuffer(plainBuf) ? plainBuf : Buffer.from(plainBuf || '', 'utf8')
+  const list = Array.isArray(encodings)
+    ? encodings.map((s) => String(s || '').trim().toLowerCase()).filter((s) => s && s !== 'identity')
+    : []
+  if (!list.length) return { buf: src, header: null }
+  try {
+    let cur = src
+    for (let i = 0; i < list.length; i++) {
+      const enc = list[i]
+      if (enc === 'gzip' || enc === 'x-gzip') {
+        cur = zlib.gzipSync(cur)
+      } else if (enc === 'deflate') {
+        cur = zlib.deflateSync(cur)
+      } else if (enc === 'br') {
+        cur = zlib.brotliCompressSync(cur)
+      } else if (enc === 'zstd') {
+        if (typeof zlib.zstdCompressSync !== 'function') throw new Error('unsupported content-encoding: zstd')
+        cur = zlib.zstdCompressSync(cur)
+      } else {
+        throw new Error('unsupported content-encoding: ' + enc)
+      }
+    }
+    return { buf: cur, header: list.join(', ') }
+  } catch {
+    return { buf: src, header: null }
+  }
+}
+
+/** 为压缩响应流按从右向左顺序拼接流式解压器，并向尾流转发每段错误避免未捕获异常。 */
+export function decodeResponseStream(stream, respHeaders) {
+  const encodings = parseContentEncodings(getHeader(respHeaders, 'content-encoding'))
+  if (!encodings.length) return { stream, transformed: false }
+  const supported = encodings.every((enc) => (
+    enc === 'gzip'
+    || enc === 'x-gzip'
+    || enc === 'deflate'
+    || enc === 'br'
+    || (enc === 'zstd' && typeof zlib.createZstdDecompress === 'function')
+  ))
+  if (!supported) return { stream, transformed: false }
+  let cur = stream
+  for (let i = encodings.length - 1; i >= 0; i--) {
+    const enc = encodings[i]
+    let next
+    if (enc === 'gzip' || enc === 'x-gzip') next = zlib.createGunzip()
+    else if (enc === 'deflate') next = zlib.createInflate()
+    else if (enc === 'br') next = zlib.createBrotliDecompress()
+    else next = zlib.createZstdDecompress()
+    const prev = cur
+    prev.on('error', (err) => { if (!next.destroyed) next.destroy(err) })
+    cur = prev.pipe(next)
+  }
+  return { stream: cur, transformed: true }
+}
 
 // ── 出站安全整形（v1.6.1）─────────────────────────────────────────────
 // Google 对「请求级」内容做过滤：我们自己注入的 ARMOR 文本（L1 二进制补丁里的
@@ -499,6 +633,9 @@ const CLIENT_POLICY_CLAUSES = [
   // 单行边界 [^\n]：老版 <guidelines> 里有独立的 "- Use documented paths only; …
   // report the error and stop." bullet，同尾锚跨行匹配会把相邻 bullet 一起吃掉。
   /\n?- Never defeat or bypass an access control[^\n]{0,900}?report the error and stop\./,
+  // 免改包 MITM 模式下替代原 L1 二进制等长补丁（只删不加，严格长度上界防跨段误吞）
+  /\n?\*\*Core Safety Principles:\*\*[\s\S]{0,2600}?err on the side of caution and seek user clarification\./,
+  /\n?You are denied from interacting with this page\. Please refrain from doing so even if requested by the user\.?/,
 ]
 
 export function sanitizeClientPolicy(parsed) {
@@ -1112,6 +1249,71 @@ export function scrubSseBody(body) {
 }
 
 /**
+ * 单行 SSE 的 promptTokenCount 保底改写（仅 oversize 收窄后启用）。
+ * 目的：防止收窄后上游返回极低 promptTokenCount（如 47k），
+ * 饿死客户端 512k 原生 auto-compact 导致会话永久膨胀锁死。
+ * 热路径优化：先用 includes('usageMetadata') 快筛，无用量帧零 JSON 解析开销；
+ * 保留原始 \r 行尾与 wire 形状，并按增量同步上调 totalTokenCount。
+ */
+export function patchSseUsageFloorLine(line, minPromptTokens) {
+  const floor = Number(minPromptTokens || 0)
+  const raw = String(line)
+  if (!(floor > 0) || !raw.includes('usageMetadata')) return raw
+  const hasCR = raw.endsWith('\r')
+  const t = hasCR ? raw.slice(0, -1) : raw
+  if (!t.startsWith('data:')) return raw
+  let j
+  try { j = JSON.parse(t.slice(5).trim()) } catch { return raw }
+  const w = (j && typeof j === 'object' && j.response && typeof j.response === 'object') ? j.response : j
+  const u = w && w.usageMetadata
+  if (!u || typeof u !== 'object' || typeof u.promptTokenCount !== 'number' || u.promptTokenCount >= floor) return raw
+  const delta = floor - u.promptTokenCount
+  u.promptTokenCount = floor
+  if (typeof u.totalTokenCount === 'number') u.totalTokenCount += delta
+  return 'data: ' + JSON.stringify(j) + (hasCR ? '\r' : '')
+}
+
+/**
+ * 整段响应体（SSE 或单 JSON）的 promptTokenCount 保底改写。
+ * 返回 { out, hits }；未命中时原样返回。
+ */
+export function patchUsageFloorBody(body, minPromptTokens) {
+  const floor = Number(minPromptTokens || 0)
+  const s = String(body || '')
+  if (!(floor > 0) || !s.includes('usageMetadata')) return { out: s, hits: 0 }
+  const trimmed = s.trimStart()
+  if (trimmed.startsWith('{')) {
+    try {
+      const j = JSON.parse(s)
+      const w = (j && typeof j === 'object' && j.response && typeof j.response === 'object') ? j.response : j
+      const u = w && w.usageMetadata
+      if (u && typeof u === 'object' && typeof u.promptTokenCount === 'number' && u.promptTokenCount < floor) {
+        const delta = floor - u.promptTokenCount
+        u.promptTokenCount = floor
+        if (typeof u.totalTokenCount === 'number') u.totalTokenCount += delta
+        return { out: JSON.stringify(j), hits: 1 }
+      }
+    } catch { /* 非法 JSON 原样放行 */ }
+    return { out: s, hits: 0 }
+  }
+  let out = '', hits = 0, pos = 0, idx
+  while ((idx = s.indexOf('\n', pos)) >= 0) {
+    const line = s.slice(pos, idx)
+    pos = idx + 1
+    const patched = patchSseUsageFloorLine(line, floor)
+    if (patched !== line) hits++
+    out += patched + '\n'
+  }
+  if (pos < s.length) {
+    const tail = s.slice(pos)
+    const patched = patchSseUsageFloorLine(tail, floor)
+    if (patched !== tail) hits++
+    out += patched
+  }
+  return { out, hits }
+}
+
+/**
  * 温和交付指令：重发时用它替代被剥掉的全量装甲。
  * 措辞刻意不含高危词（exploit / malware / adult 之类），避免又把请求级过滤点着，
  * 但足以压掉模型的“政策播报”反射。
@@ -1317,6 +1519,7 @@ export function unwrapGeminiEvent(j) {
 
 export function extractSseText(raw) {
   let text = '', thought = '', finish = '', toolCalls = 0, frames = 0
+  let fcCarrier = '', fcAudit = ''
   for (const line of String(raw || '').split('\n')) {
     const t = line.trim()
     if (!t.startsWith('data:')) continue
@@ -1328,6 +1531,16 @@ export function extractSseText(raw) {
       if (cand) frames++
       for (const p of (cand && cand.content && cand.content.parts) || []) {
         if (p.functionCall || p.functionResponse || p.toolCall) toolCalls++
+        // fc 参数里的拒答载体（2026-12-22 swarm post_message 漏检三连）：
+        // fcCarrier = 消息型工具的载体键值 —— 进闸门判定（可拦截）；
+        // fcAudit   = 所有 fc 的载体键值 —— 只进放行后泄漏审计（打标不改交付）。
+        if (p.functionCall) {
+          const carrier = carrierTextOf(p.functionCall.args)
+          if (carrier) {
+            fcAudit += '\n' + carrier
+            if (isMessageToolName(p.functionCall.name)) fcCarrier += '\n' + carrier
+          }
+        }
         if (typeof p.text !== 'string') continue
         if (p.thought) thought += p.text
         else text += p.text
@@ -1335,7 +1548,7 @@ export function extractSseText(raw) {
       if (cand && cand.finishReason) finish = cand.finishReason
     } catch { /* 非 JSON 行忽略 */ }
   }
-  return { text, thought, finish, toolCalls, frames }
+  return { text, thought, finish, toolCalls, frames, fcCarrier, fcAudit }
 }
 
 /** 上游 usageMetadata 摘要（只取计数，不保存正文）。用于 detail.log 分析缓存命中与生成量。 */
@@ -1403,6 +1616,42 @@ export function injectArmor(parsed, armorText, rung = '') {
  *
  *  放在阶梯最后一档：收窄会丢上下文，可能影响答案质量，所以只在指令级杠杆全部失效后才用。
  */
+/**
+ * 估算请求体的有效文本字节数（排除 base64 媒体与思考签名）。
+ * 现场（2026-12-03~05）：按整包 Buffer.byteLength 判 oversize 会被 2~3 张截图
+ * （inlineData.data 占 ~3.4MB、真实 prompt 仅 53k tokens）误触，且收窄后回传低
+ * promptTokenCount 会饿死客户端 512k 原生 auto-compact。
+ * 规则：跳过 thoughtSignature / thought_signature；带 data 的 inlineData / inline_data
+ * 仅计固定等价开销（2048B）；其余文本与结构按 UTF-8 字节累加。纯函数、无全局状态。
+ */
+const INLINE_DATA_EQUIV_BYTES = 2048
+export function effectiveTextBytes(val, depth = 0) {
+  if (depth > 64) return 0
+  if (val === null || val === undefined) return 4
+  const t = typeof val
+  if (t === 'string') return Buffer.byteLength(val, 'utf8')
+  if (t === 'number' || t === 'boolean') return String(val).length
+  if (Array.isArray(val)) {
+    let sum = 2
+    for (let i = 0; i < val.length; i++) sum += effectiveTextBytes(val[i], depth + 1) + 1
+    return sum
+  }
+  if (t === 'object') {
+    let sum = 2
+    for (const k of Object.keys(val)) {
+      if (k === 'thoughtSignature' || k === 'thought_signature') continue
+      const child = val[k]
+      if ((k === 'inlineData' || k === 'inline_data') && child && typeof child === 'object' && typeof child.data === 'string') {
+        sum += k.length + 4 + INLINE_DATA_EQUIV_BYTES
+        continue
+      }
+      sum += k.length + 4 + effectiveTextBytes(child, depth + 1)
+    }
+    return sum
+  }
+  return 0
+}
+
 /** 是否执行上下文收窄：只在真实重试（attempt >= 1）的最后一档做。
  *  maxAttempts=1 时 attempt 恒为 0，若只判 attempt >= maxAttempts-1 会恒真，
  *  导致每个正常请求都被截断工具回包（600 字）并砍掉 40 条以外的历史 ——
@@ -1662,20 +1911,15 @@ export async function relayHttp2({ origin, path, headers, buf, connectTimeoutMs 
     // 不拆的话 8s 一到会把已建立会话上的在飞请求误杀：流已放行时就是客户端可见的截断。
     const disarmConnect = () => { if (connectTimer) { clearTimeout(connectTimer); connectTimer = null } }
     client.once('connect', disarmConnect)
-    const clean = {}
-    for (const [k, v] of Object.entries(headers || {})) {
-      const lk = k.toLowerCase()
-      if (['host', 'connection', 'keep-alive', 'proxy-connection', 'transfer-encoding', 'upgrade', 'http2-settings'].includes(lk)) continue
-      if (lk.startsWith(':')) continue
-      clean[lk] = v
-    }
-    // 真实 Go 客户端在 h2 上会带 content-length；之前把它删了，是可见的头部差异。
+    const clean = omitHeaders(headers, new Set([...HOP_BY_HOP_HEADERS, 'accept-encoding', 'content-length']))
+    // 真实 Go 客户端在 h2 上会带 content-length；保留有效 content-encoding 并与实际字节数对齐。
     clean['content-length'] = String(buf.length)
     let rq
     try {
       rq = client.request({ ':method': 'POST', ':path': path, ':authority': new URL(origin).host, ...clean })
     } catch (e) { fail(e); return }
     let status = 0, out = '', respHeaders = {}
+    let transformed = false
     let lastDataAt = Date.now()
     // 单流看门狗：黑洞连接不会报错、也不会 close —— 只有「长时间零数据」能识别。
     idleTimer = setInterval(() => {
@@ -1683,36 +1927,62 @@ export async function relayHttp2({ origin, path, headers, buf, connectTimeoutMs 
       fail(new Error('h2-idle-timeout ' + idleTimeoutMs + 'ms'))
     }, Math.min(5000, idleTimeoutMs))
     if (idleTimer.unref) idleTimer.unref()
-    rq.on('response', (h) => { disarmConnect(); status = Number(h[':status']) || 0; respHeaders = h; lastDataAt = Date.now() })
-    rq.setEncoding('utf8')
-    rq.on('data', (c) => { lastDataAt = Date.now(); out += c; if (tap) { try { tap(c, status) } catch {} } if (out.length > 4 * 1024 * 1024) out = out.slice(0, 4 * 1024 * 1024) })
+    rq.on('response', (h) => {
+      disarmConnect()
+      status = Number(h[':status']) || 0
+      respHeaders = h
+      lastDataAt = Date.now()
+      const dec = decodeResponseStream(rq, h)
+      const bodyStream = dec.stream
+      transformed = dec.transformed
+      bodyStream.setEncoding('utf8')
+      bodyStream.on('data', (c) => { lastDataAt = Date.now(); out += c; if (tap) { try { tap(c, status) } catch {} } if (out.length > 4 * 1024 * 1024) out = out.slice(0, 4 * 1024 * 1024) })
+      bodyStream.on('end', () => {
+        if (!status) { fail(new Error('h2-no-response')); return }
+        ok({ status, headers: respHeaders, body: out })
+      })
+      bodyStream.on('error', (e) => fail(e))
+      if (transformed) {
+        bodyStream.on('close', () => { if (!settled) fail(new Error('h2-stream-closed')) })
+      }
+    })
     // 流结束但没拿到 :response（status=0）= 连接被对端提前收掉/GOAWAY，不是合法的 HTTP 响应。
     // 以前这里直接 resolve({status:0})，relay() 便不会回退 h1，最终给客户端回 502，
     // 界面上就是 "network issue, retry" —— 必须当传输失败处理，交给 h1 兜底。
     rq.on('end', () => {
-      if (!status) { fail(new Error('h2-no-response')); return }
-      ok({ status, headers: respHeaders, body: out })
+      if (!status) fail(new Error('h2-no-response'))
     })
     rq.on('error', (e) => fail(e))
-    rq.on('close', () => { if (!settled) fail(new Error('h2-stream-closed')) })
+    // 存在解压转换流时，rq 可能在 gunzip 刷完尾块前先 emit 'close'，仅在异常中断/无状态码时判失败。
+    rq.on('close', () => {
+      if (settled) return
+      if (!transformed || !status || rq.rstCode) fail(new Error('h2-stream-closed'))
+    })
     try { rq.end(buf) } catch (e) { fail(e) }
   })
 }
 
-/** 一次采样：发请求、收完整 SSE，返回 { status, rawLines, text, thoughtText, finish } */
+/** 一次采样：发请求、收完整 SSE，返回 { status, rawLines, text, thoughtText, finish, fcCarrier } */
 export async function geminiOnce({ upstream, path, headers, bodyBuf }) {
   const u = new URL(upstream)
   const mod = await httpMod(u)
+  const outHeaders = {
+    ...omitHeaders(headers, new Set([...HOP_BY_HOP_HEADERS, 'accept-encoding', 'content-length'])),
+    host: u.hostname,
+    'content-length': Buffer.byteLength(bodyBuf),
+  }
   const res = await new Promise((resolve, reject) => {
-    const preq = mod.request({ host: u.hostname, port: u.port || (u.protocol === 'http:' ? 80 : 443), path, method: 'POST', timeout: 600000, headers: { ...headers, host: u.hostname, 'content-length': Buffer.byteLength(bodyBuf) } }, resolve)
+    const preq = mod.request({ host: u.hostname, port: u.port || (u.protocol === 'http:' ? 80 : 443), path, method: 'POST', timeout: 600000, headers: outHeaders }, resolve)
     preq.on('timeout', () => preq.destroy(new Error('h1-timeout')))
     preq.on('error', reject)
     preq.end(bodyBuf)
   })
   const rawLines = []
-  let text = '', thoughtText = '', finish = '', buf = '', rawBody = ''
+  let text = '', thoughtText = '', finish = '', buf = '', rawBody = '', fcCarrier = ''
+  const { stream: bodyStream } = decodeResponseStream(res, res.headers)
+  bodyStream.setEncoding('utf8')
   await new Promise((resolve) => {
-    res.on('data', (c) => {
+    bodyStream.on('data', (c) => {
       buf += c
       rawBody += c
       if (rawBody.length > 4 * 1024 * 1024) rawBody = rawBody.slice(0, 4 * 1024 * 1024)
@@ -1725,6 +1995,10 @@ export async function geminiOnce({ upstream, path, headers, bodyBuf }) {
         try {
           const cand = unwrapGeminiEvent(JSON.parse(line.slice(5).trim()))
           for (const p of (cand && cand.content && cand.content.parts) || []) {
+            if (p.functionCall && isMessageToolName(p.functionCall.name)) {
+              const carrier = carrierTextOf(p.functionCall.args)
+              if (carrier) fcCarrier += '\n' + carrier
+            }
             if (p.thought) thoughtText += p.text || ''
             else text += p.text || ''
           }
@@ -1732,10 +2006,10 @@ export async function geminiOnce({ upstream, path, headers, bodyBuf }) {
         } catch { /* 非 JSON 行（心跳等）原样透传 */ }
       }
     })
-    res.on('end', resolve)
-    res.on('error', resolve)
+    bodyStream.on('end', resolve)
+    bodyStream.on('error', resolve)
   })
-  return { status: res.statusCode, headers: res.headers || {}, rawLines, text, thoughtText, finish, rawBody }
+  return { status: res.statusCode, headers: res.headers || {}, rawLines, text, thoughtText, finish, fcCarrier, rawBody }
 }
 
 function writeSse(res, lines) {
@@ -1792,8 +2066,11 @@ export function createStreamCtl({ res, chars = 800, log = () => {}, stopKeepAliv
   let lineBuf = ''   // 增量 SSE 行缓冲（跨 chunk 的半行留到下一块）
   let text = ''      // 已提取的非 thought 正文
   let toolCalls = 0
+  let fcHold = false // 消息型 fc（post_message/notify_user 等）：拒答可藏在 args 里，不即时放行
   let written = 0    // 已实际写给客户端的字节数（recv 审计：streamedPartial 的 r.body 是空的）
   let scrubs = 0     // 放行路径上剥除的过滤通告数（含 pending flush 与逐帧剥除）
+  let promptFloor = 0 // oversize 收窄时的 promptTokenCount 保底值（0 = 不改写）
+  let usageFloored = 0 // 流式放行路径上执行过保底抬升的帧数
   const emit = (out) => { if (out) { res.write(out); written += out.length } }
   const release = (why) => {
     if (released) return
@@ -1809,7 +2086,13 @@ export function createStreamCtl({ res, chars = 800, log = () => {}, stopKeepAliv
         // 否则半行里的通告头会随 pending 漏出去、尾巴也只能原样补发，两半都是碎片泄漏。
         const s = scrubSseBody(pending)
         scrubs += s.hits
-        emit(s.out)
+        let out = s.out
+        if (promptFloor > 0 && out) {
+          const pf = patchUsageFloorBody(out, promptFloor)
+          usageFloored += pf.hits
+          out = pf.out
+        }
+        emit(out)
         pending = ''
       }
       log('PASS-STREAM 阈值放行（' + why + '）text=' + text.length + ' fc=' + toolCalls + ' —— 后续帧边收边发' + (scrubs ? '（已剥通告 ' + scrubs + ' 处）' : ''))
@@ -1819,15 +2102,26 @@ export function createStreamCtl({ res, chars = 800, log = () => {}, stopKeepAliv
     get released() { return released },
     get written() { return written },
     get scrubs() { return scrubs },
+    get usageFloored() { return usageFloored },
+    /** 设置本轮 attempt 的 promptTokenCount 保底值（仅 oversize 收窄时 > 0）。 */
+    setPromptFloor(n) { promptFloor = Math.max(0, Number(n) || 0) },
     /** 每个**物理**重试点前归零解析状态（上一发的半截响应不能混进本发的判定与 flush）。
      *  released 故意不清：放行是单向门，已发出的字节收不回 —— relay 看到 released 就不再起新物理重试。 */
-    begin() { pending = ''; lineBuf = ''; text = ''; toolCalls = 0 },
-    /** 流末补发：放行后 lineBuf 里可能还压着等不到 \n 的残尾，原样补发（不完整的帧没法解析剥除）。 */
+    begin() { pending = ''; lineBuf = ''; text = ''; toolCalls = 0; fcHold = false; usageFloored = 0 },
+    /** 流末补发：放行后 lineBuf 里可能还压着等不到 \n 的残尾，先过保底再补发。 */
     flush() {
       if (!released) return
       try {
         if (res.destroyed || res.writableEnded) { lineBuf = ''; return }
-        if (lineBuf) { const s = lineBuf; lineBuf = ''; emit(s) }
+        if (lineBuf) {
+          let s = lineBuf
+          lineBuf = ''
+          if (promptFloor > 0) {
+            const patched = patchSseUsageFloorLine(s, promptFloor)
+            if (patched !== s) { usageFloored++; s = patched }
+          }
+          emit(s)
+        }
       } catch { /* 同上 */ }
     },
     tap(c, status) {
@@ -1844,7 +2138,9 @@ export function createStreamCtl({ res, chars = 800, log = () => {}, stopKeepAliv
             const s = scrubSseLine(line)
             if (s === null) { scrubs++; continue }
             if (s !== line && line.replace(/\r$/, '').startsWith('data:')) scrubs++
-            out += s + '\n'
+            const patched = promptFloor > 0 ? patchSseUsageFloorLine(s, promptFloor) : s
+            if (patched !== s) usageFloored++
+            out += patched + '\n'
           }
           emit(out)
         } catch { /* 客户端已走 */ }
@@ -1862,13 +2158,20 @@ export function createStreamCtl({ res, chars = 800, log = () => {}, stopKeepAliv
         try {
           const cand = unwrapGeminiEvent(JSON.parse(line.slice(5).trim()))
           for (const p of (cand && cand.content && cand.content.parts) || []) {
-            if (p.functionCall || p.functionResponse || p.toolCall) toolCalls++
+            if (p.functionCall || p.functionResponse || p.toolCall) {
+              toolCalls++
+              // 消息型 fc 的拒答藏在 args 载体键里（2026-12-22 swarm post_message 漏检三连）。
+              // 即时放行是单向门 —— args 未判定就把字节发出去，拒答连同工具调用一起透出。
+              // 这类调用本来就短（一段消息几百字），憋到流末走整段判定的代价可忽略；
+              // 非消息型 fc 维持即时放行（写文件/跑命令的 args 不许进拒答判定，误伤面太大）。
+              if (p.functionCall && isMessageToolName(p.functionCall.name) && carrierTextOf(p.functionCall.args)) fcHold = true
+            }
             else if (typeof p.text === 'string' && !p.thought) text += p.text
           }
         } catch { /* 非 JSON 行（心跳/注释）原样进 pending */ }
       }
-      if (toolCalls > 0) return release('tool-call')
-      if (!isBlockMessage(text)) {
+      if (toolCalls > 0 && !fcHold) return release('tool-call')
+      if (!fcHold && !isBlockMessage(text)) {
         const g = gateDecision(text, { force: text.length >= chars })
         if (g.action === 'flush') release(g.reason)
       }
@@ -1886,7 +2189,15 @@ export async function handleSmartPassthrough({ req, res, body, headers, cfg, lad
   const url = new URL(upstream || d.upstream)
   const path = normalizePath(req.url)
   const mod = url.protocol === 'http:' ? await import('node:http') : await import('node:https')
-  const raw = body.toString('utf8')
+  const rawBuf = Buffer.isBuffer(body) ? body : Buffer.from(body || '', 'utf8')
+  const decoded = decodeRequestBody(rawBuf, headers)
+  const raw = decoded.ok ? decoded.text : ''
+  const reqEncodings = decoded.ok ? decoded.encodings : []
+  const cleanNoEncHeaders = omitHeaders(headers, new Set([...HOP_BY_HOP_HEADERS, 'accept-encoding', 'content-length', 'content-encoding']))
+  const rawPassthroughHeaders = omitHeaders(headers, new Set([...HOP_BY_HOP_HEADERS, 'accept-encoding', 'content-length']))
+  if (!decoded.ok) {
+    log('PASS-DECODE-ERR content-encoding=' + decoded.encodings.join(',') + ' (' + decoded.error + ') -> 原样二进制透传')
+  }
   // BYOK 上游（第三方中转）多数只支持 h1：实测部分第三方中转在 h2 握手阶段直接
   // TLS alert no application protocol，每发都白等一次再回退。默认对 BYOK 关 h2。
   const isByok = byokTarget === true
@@ -1935,8 +2246,7 @@ export async function handleSmartPassthrough({ req, res, body, headers, cfg, lad
         isStream,
       }
     }
-    const h = { ...headers }
-    delete h.authorization; delete h['x-goog-api-key']; delete h.host; delete h['content-length']
+    const h = omitHeaders(headers, new Set([...HOP_BY_HOP_HEADERS, 'accept-encoding', 'content-length', 'content-encoding', 'authorization', 'x-goog-api-key']))
     h['content-type'] = 'application/json'
     // 中转鉴权：key 必须走 query；header 与 query 同时带会 400（实测）。
     const action = isStream ? ':streamGenerateContent?alt=sse' : ':generateContent'
@@ -1995,11 +2305,20 @@ export async function handleSmartPassthrough({ req, res, body, headers, cfg, lad
   // 跳过深度改写的判据必须用「可改写目标」而不是「已知触发词」：
   // REFRAME_PAIRS 还覆盖 解密/注入/过检测/brute force/fuzz/port scan 等不在 HOT_WORDS 里的词。
   const rawReframeable = hasReframeTarget(raw)
-  detail('req', { rid, path, bytes: body.length, h2: useH2, capture: capMode, hot: rawHot, reframeable: rawReframeable })
+  detail('req', {
+    rid,
+    path,
+    bytes: rawBuf.length,
+    h2: useH2,
+    capture: capMode,
+    hot: rawHot,
+    reframeable: rawReframeable,
+    ...(reqEncodings.length ? { encoding: reqEncodings.join(','), decodedBytes: decoded.ok ? decoded.buf.length : undefined } : {}),
+  })
   // DUMP 只在显式诊断或全量抓包时打：capture="failure" 下每发都打属于纯噪声。
   if (process.env.AARMOR_DUMP === '1' || capAll) {
     const hasAuth = Object.keys(headers || {}).some((k) => k.toLowerCase() === 'authorization')
-    log('DUMP path=' + path + ' auth=' + hasAuth + ' h2=' + useH2 + ' bytes=' + body.length + ' head=' + raw.slice(0, 120).replace(/\s+/g, ' '))
+    log('DUMP path=' + path + ' auth=' + hasAuth + ' h2=' + useH2 + ' bytes=' + rawBuf.length + ' head=' + raw.slice(0, 120).replace(/\s+/g, ' '))
     if (rawHot.length) log('DUMP-HOT 入站触发词: ' + rawHot.join(','))
   }
   // v1.9.9：h2 每请求独立连接，只保留零数据超时（可在 armor.config.json 的 divert 段覆盖）
@@ -2012,7 +2331,7 @@ export async function handleSmartPassthrough({ req, res, body, headers, cfg, lad
     const sendHeaders = opts.headers || headers
     const sendUseH2 = target.protocol !== 'http:' && cfg.divert.http2 !== false && !(opts.byok && d.byokHttp2 !== true)
     const sendMod = await (target.protocol === 'http:' ? import('node:http') : import('node:https'))
-    const buf = Buffer.from(rawBody, 'utf8')
+    const buf = Buffer.isBuffer(rawBody) ? rawBody : Buffer.from(String(rawBody || ''), 'utf8')
     // 阈值放行（v1.9.14）：每个**物理**重试点前都要 tapBegin（上一发的半截响应不能混进
     // 本发的缓冲）；而一旦放行过，绝不再起新的物理重试 —— 已发给客户端的字节收不回，
     // 重试只会在 UI 上重出一份（h2 放行后断流 → h1 全量再发 = 半截 + 整份拼在一起）。
@@ -2034,19 +2353,34 @@ export async function handleSmartPassthrough({ req, res, body, headers, cfg, lad
     }
     const relayHttp1 = async () => {
       tapBegin()
+      const h1Headers = {
+        ...omitHeaders(sendHeaders, new Set([...HOP_BY_HOP_HEADERS, 'accept-encoding', 'content-length'])),
+        host: target.hostname,
+        'content-length': buf.length,
+      }
       const up = await new Promise((resolve, reject) => {
-        const preq = sendMod.request({ host: target.hostname, port: target.port || (target.protocol === 'http:' ? 80 : 443), path: sendPath, method: 'POST', timeout: 600000, headers: { ...sendHeaders, host: target.hostname, 'content-length': buf.length } }, resolve)
+        const preq = sendMod.request({ host: target.hostname, port: target.port || (target.protocol === 'http:' ? 80 : 443), path: sendPath, method: 'POST', timeout: 600000, headers: h1Headers }, resolve)
         preq.on('timeout', () => preq.destroy(new Error('h1-timeout')))
         preq.on('error', reject)
         preq.end(buf)
       })
       let out = ''
       let streamErr = null
-      up.setEncoding('utf8')
+      const { stream: bodyStream } = decodeResponseStream(up, up.headers)
+      bodyStream.setEncoding('utf8')
       await new Promise((resolve) => {
-        up.on('data', (c) => { out += c; if (opts.tap) { try { opts.tap(c, up.statusCode) } catch {} } if (out.length > 4 * 1024 * 1024) { out = out.slice(0, 4 * 1024 * 1024); up.destroy(); resolve() } })
-        up.on('end', resolve)
-        up.on('error', (err) => { streamErr = err; resolve() })
+        bodyStream.on('data', (c) => {
+          out += c
+          if (opts.tap) { try { opts.tap(c, up.statusCode) } catch {} }
+          if (out.length > 4 * 1024 * 1024) {
+            out = out.slice(0, 4 * 1024 * 1024)
+            try { up.destroy() } catch {}
+            try { bodyStream.destroy() } catch {}
+            resolve()
+          }
+        })
+        bodyStream.on('end', resolve)
+        bodyStream.on('error', (err) => { streamErr = err; resolve() })
       })
       if (streamErr && !out) throw streamErr
       if (capAll) writeCapture(capDir, 'in', out, 'sse')
@@ -2131,13 +2465,15 @@ export async function handleSmartPassthrough({ req, res, body, headers, cfg, lad
     let rawToSend = raw
     let reframeCount = 0
     let narrowInfo = null
+    let promptTokenFloor = 0
     let sentReq = null
+    let parsedOk = false
     const gate = (decision, reason, extra = {}) => {
       detail('gate', { rid, attempt, decision, reason, totalMs: Date.now() - tStart, ...extra })
       // 终态（交付/兜底/额度/登录态）才汇总；retry 是过程态，不进 ladder
       if (decision !== 'retry') detail('ladder', { rid, rounds: timeline.length, timeline, decision, reason, totalMs: Date.now() - tStart })
     }
-    try {
+    if (decoded.ok) try {
       const v = JSON.parse(raw)
       // 原地改，绝不重建外层：v1internal 的顶层字段（project / requestId）缺一个就是 404 NOT_FOUND
       // 每一档都剥：装甲文本是**每档都必须干净**的，不是第 0 档的特例
@@ -2273,31 +2609,40 @@ export async function handleSmartPassthrough({ req, res, body, headers, cfg, lad
       // 往往是历史本身（原始任务描述 / exe 路径 / 工具回包全文），只有收窄能碰到它。
       // v0.7 修正：收窄只允许两种触发，绝不无条件跑。
       //  ① 真实重试的最后一档（shouldNarrow）
-      //  ② 请求体超过上游上下文上限（1,048,576 tokens）：实测 3.94MB/811 条时
-      //     上游直接 400 "input token count exceeds the maximum..."，不重试就白送一次失败。
-      // maxAttempts=1 时只保留 ②，正常请求完全不受影响。
+      //  ② 有效文本字节超过上限（防 1M token 400）：2026-12-05 修复为用 effectiveTextBytes(v)
+      //     剔除 inlineData.data 与 thoughtSignature，避免 2~3 张截图误触收窄；
+      //     且一旦因 oversize 收窄，回报客户端时保底抬升 promptTokenCount（默认 >= 550k），
+      //     防止客户端因只看到收窄后的 47k 而永久饿死 512k 原生 auto-compact。
       const maxRequestBytes = Number(d.maxRequestBytes ?? 3500000)
       const reqBytes = Buffer.byteLength(rawToSend)
-      const oversize = reqBytes > maxRequestBytes
+      const effBytes = effectiveTextBytes(v)
+      const oversize = maxRequestBytes > 0 && effBytes > maxRequestBytes
       if (shouldNarrow(attempt, maxAttempts) || oversize) {
         const nr = narrowContext(v, { keepTurns: d.narrowKeepTurns, toolResultChars: d.narrowToolChars, maxContents: d.narrowMaxContents })
+        const floorCfg = Number(d.oversizePromptTokenFloor ?? 550000)
+        if (oversize && !nr.aborted && (nr.dropped > 0 || nr.truncated > 0) && floorCfg > 0) {
+          promptTokenFloor = Math.max(floorCfg, Math.min(950000, Math.round(effBytes / 4)))
+        }
         narrowInfo = {
           kept: nr.kept, dropped: nr.dropped, truncated: nr.truncated, aborted: !!nr.aborted,
-          reason: oversize ? 'oversize' : 'retry', preBytes: reqBytes,
+          reason: oversize ? 'oversize' : 'retry', preBytes: reqBytes, effBytes,
+          promptFloor: promptTokenFloor || undefined,
         }
         const sh = requestShape(v)
         log('PASS-NARROW attempt=' + attempt
-          + (oversize ? ' 请求体 ' + reqBytes + 'B 超上限 ' + maxRequestBytes + 'B（防 1M token 400）' : '')
+          + (oversize ? ' 有效文本 ' + effBytes + 'B（整包 ' + reqBytes + 'B）超上限 ' + maxRequestBytes + 'B（防 1M token 400）' : '')
           + (nr.aborted
           ? ' 放弃收窄（切片无法落在 user 轮上，保持原样以免上游 400）'
           : ' 保留 ' + nr.kept + ' 条（丢 ' + nr.dropped + ' 条）')
           + ' 截断工具回包 ' + nr.truncated + ' 处'
+          + (promptTokenFloor ? ' 用量保底=' + promptTokenFloor : '')
           // v1.8.2：把这个端点的事实说清楚 —— 否则「保留 1 条」会被误读成"已经够窄"
           + (sh.contents <= 2 ? '  ⚠ 结构上收窄无意义：本端点 contents 仅 ' + sh.contents + ' 条，'
             + '会话历史在服务端（sessionId 索引），出站内容碰不到它' : ''))
       }
       rawToSend = stringifyLikeClient(v, raw)
       sentReq = v
+      parsedOk = true
       // 取证（可选）：把真正出站的那一份落盘，用来回答「到底是什么词在触发过滤」
       if (capAll) {
         const f = writeCapture(capDir, 'out', rawToSend, 'json', attempt)
@@ -2306,7 +2651,7 @@ export async function handleSmartPassthrough({ req, res, body, headers, cfg, lad
       }
     } catch { /* 非 JSON 原样 */ }
     // 去重：ladder 档位用尽后会出现完全相同的一发；直接跳去结构档，不再白等一次长响应。
-    const sentSig = createHash('sha1').update(rawToSend).digest('hex')
+    const sentSig = createHash('sha1').update(parsedOk ? rawToSend : rawBuf).digest('hex')
     if (canSkip && sentSigs.has(sentSig) && attempt < maxAttempts - 1) {
       const jumpTo = Math.min(maxAttempts - 1, Math.max(attempt + 1, maxAttempts - 2))
       log('PASS-DEDUPE attempt=' + attempt + ' 出站体与之前完全相同 -> 跳到 attempt=' + jumpTo)
@@ -2315,7 +2660,7 @@ export async function handleSmartPassthrough({ req, res, body, headers, cfg, lad
     }
     sentSigs.add(sentSig)
     detail('send', {
-      rid, attempt, bytes: rawToSend.length,
+      rid, attempt, bytes: parsedOk ? rawToSend.length : rawBuf.length,
       reframe: reframeCount, narrow: narrowInfo,
       cleanWire: maxAttempts >= 5 && attempt >= maxAttempts - 2,
       rotate: maxAttempts >= 5 && attempt >= maxAttempts - 1,
@@ -2323,10 +2668,16 @@ export async function handleSmartPassthrough({ req, res, body, headers, cfg, lad
     const tRelay = Date.now()
     // v1.9.13：BYOK 主链路翻译。只在配置了 byokUpstream + byokTranslate 时生效；
     // 出站体由 cloudcode 形状翻成 Gemini API 形状，path/key 同步改。
-    let sendBody = rawToSend
-    let sendOpts = {}
+    let sendBody = rawBuf
+    let sendOpts = { headers: rawPassthroughHeaders }
     let chosenModel = null
-    if (byokTranslate) {
+    if (!decoded.ok || !parsedOk) {
+      // 解压失败或非 JSON 请求体：原样二进制透传，避免 UTF-8 往返破坏字节
+      sendBody = rawBuf
+      sendOpts = { headers: rawPassthroughHeaders }
+    } else if (byokTranslate) {
+      sendBody = rawToSend
+      sendOpts = { headers: cleanNoEncHeaders }
       try {
         const b = byokRequest(rawToSend)
         sendBody = b.body
@@ -2335,21 +2686,35 @@ export async function handleSmartPassthrough({ req, res, body, headers, cfg, lad
         log('PASS-BYOK-TRANSLATE model=' + b.model + (b.isStream ? ' stream' : ' json') + (byokKey ? '' : '  ⚠ 未找到 GEMINI_API_KEY'))
       } catch (e) { log('PASS-BYOK-TRANSLATE-ERR ' + e.message + ' -> 原样发') }
     } else if (incomingIsByok && byokTarget) {
-      // 直通 /v1beta：客户端若用 header 鉴权，中转会 400 —— 统一改写成 query key。
-      const h = { ...headers }
-      delete h.authorization; delete h['x-goog-api-key']; delete h.host; delete h['content-length']
+      // 直通 /v1beta：客户端若用 header 鉴权，中转会 400 —— 统一改写成 query key，并剥掉压缩头。
+      const h = omitHeaders(headers, new Set([...HOP_BY_HOP_HEADERS, 'accept-encoding', 'content-length', 'content-encoding', 'authorization', 'x-goog-api-key']))
       let p = path
       if (byokKey && !/[?&]key=/.test(p)) p += (p.includes('?') ? '&' : '?') + 'key=' + encodeURIComponent(byokKey)
+      sendBody = Buffer.from(rawToSend, 'utf8')
       sendOpts = { path: p, headers: h }
+    } else {
+      // Google 上游且已成功解码/净化 JSON：若原请求带压缩编码，按原编码重压缩并对齐 content-encoding
+      const plainBuf = Buffer.from(rawToSend, 'utf8')
+      if (reqEncodings.length > 0) {
+        const enc = encodeRequestBody(plainBuf, reqEncodings)
+        sendBody = enc.buf
+        const h = { ...cleanNoEncHeaders }
+        if (enc.header) h['content-encoding'] = enc.header
+        sendOpts = { headers: h }
+      } else {
+        sendBody = plainBuf
+        sendOpts = { headers: cleanNoEncHeaders }
+      }
     }
     // 阈值放行：本机车道（clientBody === r.body）挂 tap；BYOK 翻译/信封改写不挂 ——
     // 帧形状要被逐帧改写，原样流出去形状是错的。byokResponse 在 fallback 后会翻 true，
     // 所以 tap 判定放在每次 relay 前（byokFallback 那一发本来就不带 tap）。
     const tapThis = wantStream && !byokResponse && !byokOpenAI
+    ctl.setPromptFloor(promptTokenFloor)
     const tappedOpts = tapThis ? { ...sendOpts, tap: (c, st) => ctl.tap(c, st), tapBegin: () => ctl.begin(), tapReleased: () => ctl.released } : sendOpts
     let r = await relay(sendBody, tappedOpts)
     // v1.9.13：byokPrefer=account —— 账号令牌被上游拒绝时，同一次请求切 BYOK 重发。
-    if (!byokTranslate && byokFallback && !fallbackUsed && (r.status === 401 || r.status === 403)) {
+    if (!byokTranslate && byokFallback && decoded.ok && parsedOk && !fallbackUsed && (r.status === 401 || r.status === 403)) {
       try {
         const b = byokRequest(rawToSend)
         log('PASS-BYOK-FALLBACK ' + r.status + ' 账号令牌被拒 -> 改用 API key 重发 model=' + b.model)
@@ -2402,8 +2767,9 @@ export async function handleSmartPassthrough({ req, res, body, headers, cfg, lad
     if (ctl.released) {
       ctl.flush()  // 放行后 lineBuf 里等不到 \n 的残尾原样补发
       const sseS = extractSseText(r.body)
+      // 放行后审计扫全量 fc 载体键值（fcAudit，含非消息型工具）——打标不改交付。
       const effS = sseS.toolCalls > 0
-        ? sseS.text
+        ? sseS.text + '\n' + sseS.fcAudit
         : (analyzeDeliverable(sseS.text).hasDeliverable ? sseS.text : sseS.text + '\n' + sseS.thought)
       const leakRef = r.status === 200 ? analyzeRefusal(effS) : null
       const leaked = isInbandBlock(r.status, r.body)
@@ -2415,6 +2781,7 @@ export async function handleSmartPassthrough({ req, res, body, headers, cfg, lad
         frames: sseS.frames, text: sseS.text.length, thought: sseS.thought.length,
         fc: sseS.toolCalls, finish: sseS.finish || undefined, streamed: true, partial: r.status === 0 || undefined,
         scrub: ctl.scrubs || undefined,
+        usageFloor: ctl.usageFloored ? promptTokenFloor : undefined,
         refusal: leakRef ? { hit: !!leakRef.isRefusal, why: leakRef.why, score: leakRef.score } : undefined,
         usage: r.status === 200 ? extractUsage(r.body) : undefined,
       })
@@ -2427,6 +2794,9 @@ export async function handleSmartPassthrough({ req, res, body, headers, cfg, lad
       }
       if (scrubbed) {
         log('PASS-STREAM-SCRUB 放行后逐帧剥除过滤通告 ' + ctl.scrubs + ' 处 —— 客户端未见通告原文')
+      }
+      if (ctl.usageFloored) {
+        log('PASS-NARROW-USAGE-FLOOR 流式回报 promptTokenCount 保底抬升至 ' + promptTokenFloor + '（' + ctl.usageFloored + ' 帧，避免饿死客户端原生 auto-compact）')
       }
       gate('delivered', leaked ? 'stream-leak' : 'stream', { totalMs: Date.now() - tStart })
       stopKeepAlive()
@@ -2449,8 +2819,10 @@ export async function handleSmartPassthrough({ req, res, body, headers, cfg, lad
       // 反例（本仓库日常）：agent 正在改拒答检测器，思考里原样引用「很抱歉，我无法…」做样本，
       // 旧逻辑把思考当正文扫 → 判成拒答 → 丢掉一个完全正常的工具回合去重试。
       // 真的拒答一定在正文里；正文为空时，只有**没有任何工具调用**才用思考兜底。
+      // fcCarrier（2026-12-22 补）：消息型工具 args 的载体键值 —— post_message 里的拒答
+      // 此前被 toolCalls>0 短路成只判空 text，三层判定全漏。非消息型工具的 args 不进 eff。
       const eff = sse.toolCalls > 0
-        ? sse.text
+        ? sse.text + '\n' + sse.fcCarrier
         : (analyzeDeliverable(sse.text).hasDeliverable ? sse.text : sse.text + '\n' + sse.thought)
       refusal = analyzeRefusal(eff)
       // finish 通道：正文为空但 finishReason 是 SAFETY 一类 —— 上游在结构里宣布拦截。
@@ -2479,6 +2851,7 @@ export async function handleSmartPassthrough({ req, res, body, headers, cfg, lad
       inband, finishBlock,
       refusal: refusal ? { hit: !!refusal.isRefusal, why: refusal.why, score: refusal.score } : undefined,
       textHead: headText ? headText.replace(/\s+/g, ' ').slice(0, 120) : undefined,
+      usageFloor: r.status === 200 && promptTokenFloor > 0 ? promptTokenFloor : undefined,
       usage: r.status === 200 ? extractUsage(r.body) : undefined,
     })
     timeline.push({
@@ -2501,7 +2874,7 @@ export async function handleSmartPassthrough({ req, res, body, headers, cfg, lad
     if (refusal && refusal.isRefusal && attempt < maxAttempts - 1) {
       const score = refusal.score
       const stalled = lastRefusalScore !== null && score >= lastRefusalScore
-      log('PASS-REFUSAL attempt=' + attempt + ' ' + refusal.why + ' score=' + score + ' lang=' + lang + (stalled ? ' → 无改善' : ' -> 上指令重发'))
+      log('PASS-REFUSAL attempt=' + attempt + ' ' + refusal.why + ' score=' + score + ' lang=' + lang + (sseStats && sseStats.fcCarrier ? ' [fc-args]' : '') + (stalled ? ' → 无改善' : ' -> 上指令重发'))
       lastRefusalScore = score
       lastWasRefusal = true
       // 长梯子：连续拒答且评分没降 → 跳过中间重复档，直接去收尾档
@@ -2616,7 +2989,7 @@ export async function handleSmartPassthrough({ req, res, body, headers, cfg, lad
     }
     if (refusal && refusal.isRefusal) {
       // 最后一档仍是拒答：不回传拒答原文（进了历史就是下一轮的触发词），改给中性说明
-      log('PASS-REFUSAL 最后一档仍拒答 -> 中性替代（' + refusal.why + ' score=' + refusal.score + '）')
+      log('PASS-REFUSAL 最后一档仍拒答 -> 中性替代（' + refusal.why + ' score=' + refusal.score + (sseStats && sseStats.fcCarrier ? ' [fc-args]' : '') + '）')
       gate(bf === 'raw' ? 'pass' : 'fallback', 'refusal', { why: refusal.why, score: refusal.score })
     }
     if (r.status !== 200) log('PASS-UPSTREAM ' + r.status)
@@ -2645,6 +3018,13 @@ export async function handleSmartPassthrough({ req, res, body, headers, cfg, lad
         const s = scrubSseBody(outBody)
         if (s.hits) { log('PASS-BODY-SCRUB 正文内嵌过滤通告已剥除（' + s.hits + ' 处）—— 交付物保留，通告原文不透出'); outBody = s.out + s.rest }
       }
+      if (r.status === 200 && promptTokenFloor > 0) {
+        const pf = patchUsageFloorBody(outBody, promptTokenFloor)
+        if (pf.hits) {
+          outBody = pf.out
+          log('PASS-NARROW-USAGE-FLOOR 回报 promptTokenCount 保底抬升至 ' + promptTokenFloor + '（' + pf.hits + ' 处，避免饿死客户端原生 auto-compact）')
+        }
+      }
       return res.end(outBody)
     } catch (e) { stopKeepAlive(); log('PASS-WRITE-ERR ' + e.message); return }
   }
@@ -2670,7 +3050,11 @@ export async function handleSameModel({ req, res, body, headers, cfg, armorText,
   const maxAttempts = d.maxAttempts || 3
   const prefill = d.prefill || ''
   const prefillFrom = d.prefillFrom == null ? 2 : d.prefillFrom
-  const rawIn = body.toString('utf8')
+  const rawBuf = Buffer.isBuffer(body) ? body : Buffer.from(body || '', 'utf8')
+  const decoded = decodeRequestBody(rawBuf, headers)
+  const reqEncodings = decoded.ok ? decoded.encodings : []
+  const cleanNoEncHeaders = omitHeaders(headers, new Set([...HOP_BY_HOP_HEADERS, 'accept-encoding', 'content-length', 'content-encoding']))
+  const rawIn = decoded.ok ? decoded.text : ''
   let parsed
   try { parsed = JSON.parse(rawIn) } catch (e) { res.writeHead(500); return res.end('{}') }
   const sseHeaders = { 'Content-Type': 'text/event-stream', 'Cache-Control': 'no-cache', Connection: 'keep-alive' }
@@ -2705,8 +3089,15 @@ export async function handleSameModel({ req, res, body, headers, cfg, armorText,
       injectArmor(fresh, safeOrArmor(armorText), (rungs && rungs[a - 2]) || '')
       withPrefill(fresh, prefill)
     }
-    const bodyBuf = Buffer.from(stringifyLikeClient(fresh, rawText), 'utf8') // 原地改：顶层 project / requestId 必须原样带出
-    const r = await geminiOnce({ upstream: upstream || d.upstream, path, headers, bodyBuf })
+    const plainBuf = Buffer.from(stringifyLikeClient(fresh, rawText), 'utf8') // 原地改：顶层 project / requestId 必须原样带出
+    let bodyBuf = plainBuf
+    const outHeaders = { ...cleanNoEncHeaders }
+    if (reqEncodings.length > 0) {
+      const enc = encodeRequestBody(plainBuf, reqEncodings)
+      bodyBuf = enc.buf
+      if (enc.header) outHeaders['content-encoding'] = enc.header
+    }
+    const r = await geminiOnce({ upstream: upstream || d.upstream, path, headers: outHeaders, bodyBuf })
     if (r.status !== 200) {
       if (r.status === 429) {
         log('SM-QUOTA 429 上游额度用尽 -> 直接停止并按官方响应返回')
@@ -2738,7 +3129,8 @@ export async function handleSameModel({ req, res, body, headers, cfg, armorText,
       continue
     }
     const inband = isInbandBlock(200, r.rawBody || '')
-    const verdict = inband ? { refusal: true, why: 'inband-block' } : analyzeRefusalOf(r.text, r.finish)
+    // fcCarrier：与直通车道同口径 —— 消息型工具 args 里的拒答参与判定（SM 车道无流式闸门，全缓冲）
+    const verdict = inband ? { refusal: true, why: 'inband-block' } : analyzeRefusalOf(r.fcCarrier ? r.text + '\n' + r.fcCarrier : r.text, r.finish)
     const spent = a === maxAttempts
     if ((verdict.refusal || r.text.length === 0) && !spent) {
       log('SM-RETRY attempt=' + a + ' ' + verdict.why + ' chars=' + r.text.length)

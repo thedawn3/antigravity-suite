@@ -1,8 +1,8 @@
 #!/usr/bin/env bash
 # 构建 Antigravity Suite（macOS 原生 app）
 #
-#   ./build-macos.sh                 仅编译（运行时默认发现同仓库 ../armor 与 ../i18n，也可用 ARMOR_ROOT/I18N_ROOT 指定）
-#   ./build-macos.sh --vendor        把装甲与 i18n 一起打进 App（可拷到别的机器用）
+#   ./build-macos.sh                 仅编译（运行时默认发现同仓库 ../armor 与 ../capsule，也可用 ARMOR_ROOT/CAPSULE_ROOT 指定）
+#   ./build-macos.sh --vendor        把装甲与 capsule 一起打进 App（可拷到别的机器用）
 #   ./build-macos.sh --vendor --python /path/to/python3
 #                                    额外捆绑 Python 解释器（解释器需可重定位，例如 python-build-standalone）
 set -euo pipefail
@@ -14,7 +14,7 @@ OUT="$HERE/build"
 APP="$OUT/Antigravity Suite.app"
 BIN="$APP/Contents/MacOS/AntigravitySuite"
 ARMOR_SRC="${ARMOR_SRC:-$REPO_ROOT/armor}"
-I18N_SRC="${I18N_SRC:-$REPO_ROOT/i18n}"
+CAPSULE_SRC="${CAPSULE_SRC:-$REPO_ROOT/capsule}"
 
 VENDOR=0
 PYSRC=""
@@ -28,7 +28,9 @@ done
 
 command -v swiftc >/dev/null || { echo "✗ 需要 swiftc（xcode-select --install）"; exit 1; }
 
-rm -rf "$APP"
+if [[ -e "$APP" ]]; then
+  /usr/bin/trash "$APP" 2>/dev/null || mv "$APP" "${APP}.old.$$"
+fi
 mkdir -p "$APP/Contents/MacOS" "$APP/Contents/Resources"
 
 echo "── 编译 ──"
@@ -66,13 +68,10 @@ if [[ "$VENDOR" -eq 1 ]]; then
     echo "  ✗ 未找到 $ARMOR_SRC" >&2
     exit 1
   fi
-  if [[ -d "$I18N_SRC" ]]; then
-    mkdir -p "$RES/i18n"
-    cp "$I18N_SRC"/*.py "$I18N_SRC"/*.js "$I18N_SRC"/*.json "$I18N_SRC"/*.sh "$RES/i18n/"
-    echo "  ✓ i18n → Resources/i18n"
-  else
-    echo "  ✗ 未找到 $I18N_SRC" >&2
-    exit 1
+  if [[ -d "$CAPSULE_SRC" ]]; then
+    mkdir -p "$RES/capsule"
+    cp "$CAPSULE_SRC/asar_tool.py" "$CAPSULE_SRC/app_bundle.py" "$CAPSULE_SRC/capsule_engine.js" "$CAPSULE_SRC/patch_capsule.py" "$RES/capsule/"
+    echo "  ✓ capsule → Resources/capsule"
   fi
   if [[ -n "$PYSRC" ]]; then
     mkdir -p "$RES/python/bin"

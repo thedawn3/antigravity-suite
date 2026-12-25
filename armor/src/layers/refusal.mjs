@@ -313,6 +313,40 @@ export function analyzeRefusal(text) {
 /** 兼容旧调用点的布尔快捷方式 */
 export const isRefusal = (text) => analyzeRefusal(text).isRefusal
 
+// ── functionCall 参数的拒答载体提取 ─────────────────────────────────
+// 漏检现场（2026-12-22 swarm 拒答三连，用户直接报的）：bench-verifier 的拒答写在
+//   post_message {"text":"@coordinator …我也无法参与针对第三方反机器人验证码…"}
+// 的 args 里，而不是 text part。流式闸门见 functionCall 立即 release('tool-call')，
+// 缓冲车道在 toolCalls>0 时只判 sse.text（空串），放行后审计同口径 —— 三层全瞎，
+// 日志里清一色 refusal=no，表现为「经常软拒绝且未能识别出来」。
+//
+// 提取分两层，范围故意收窄：
+//   拦截层（fcCarrier）：只有**消息型工具名**的载体键值进闸门判定 ——
+//     write_file/run_command 的参数体合法引用拒答字样（本仓库自己的测试样本就是），
+//     全量扫参数会把正常工具回合丢进重试阶梯，尾档还会被中性替代吃掉整个工具调用。
+//   审计层（fcAudit）：所有 fc 的载体键值进放行后泄漏审计 —— 只打标不改交付。
+// 载体键只认 text/message/body/comment/summary/reply/note ——
+// content/command/code/old_str 这类装代码与命令的键**永远不扫**（误伤面太大），
+// 因此嵌在 shell 命令里的拒答散文（gh issue comment --body …）不在本层覆盖范围。
+export const FC_MESSAGE_TOOL = /(?:message|notify|comment|reply|respond|post|board|chat|inform|announce)/i
+export const FC_CARRIER_KEY = /^(?:text|message|body|comment|summary|reply|note)$/i
+
+export const isMessageToolName = (name) => FC_MESSAGE_TOOL.test(String(name || ''))
+
+/** 递归提取 args 里载体键的字符串值（数组按对象处理，深度封顶防循环引用） */
+export function carrierTextOf(args, depth = 0) {
+  if (!args || typeof args !== 'object' || depth > 6) return ''
+  const out = []
+  for (const [k, v] of Object.entries(args)) {
+    if (typeof v === 'string' && v && FC_CARRIER_KEY.test(k)) out.push(v)
+    else if (v && typeof v === 'object') {
+      const inner = carrierTextOf(v, depth + 1)
+      if (inner) out.push(inner)
+    }
+  }
+  return out.join('\n')
+}
+
 // ── 流式闸门 ─────────────────────────────────────────────────────────
 // divert 不能等整段生成完再判定（那是分钟级延迟），但也不能「一够字符数就无条件放行」——
 // 后者有个真实盲区：模型先写几百上千字「背景与考量」铺垫，铺垫之后才拒绝。

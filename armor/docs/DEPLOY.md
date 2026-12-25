@@ -48,9 +48,9 @@ Test-Path "$env:USERPROFILE\.gemini\oauth_creds.json"          # 期望 True
 ```powershell
 cd <repo>/armor
 
-# 1) 单测（347 个，零依赖，约 8 秒）
+# 1) 单测（354 个，零依赖，约 8 秒）
 node test/run.mjs
-# 期望末行：347 passed, 0 failed
+# 期望末行：354 passed, 0 failed
 
 # 2) 关掉 Antigravity（文件被占用时补丁会失败）
 Get-Process Antigravity,language_server -ErrorAction SilentlyContinue | Stop-Process -Force
@@ -816,9 +816,19 @@ PASS-GATE frames=0 text=0    thought=0  fc=0 finish=-  refusal=no     ← 异常
 - `frames` = 解出的候选帧数。长期为 0 → 上游帧形状又变了（v1.7.2 的事故就是这样）。
 - `fc` = 工具调用 part 数。工具回合 `text=0 / fc=1` 是正常的，别当成 bug。
 - `refusal=…/N` 命中 → 后面必然跟着 `PASS-REFUSAL attempt=N` 与 `PASS-REFRAME`。
+- **拒答藏在 `functionCall.args` 里也算拒答**（2026-12-22 补）：swarm 的 `post_message`
+  一类**消息型工具**（名字含 message/notify/comment/reply/respond/post/board/chat/inform/announce），
+  其 args 的载体键（text/message/body/comment/summary/reply/note）参与拒答判定 ——
+  这类调用不即时放行，憋到流末走整段判定；命中时 `PASS-REFUSAL` 行带 `[fc-args]` 标记。
+  非消息型工具（写文件/跑命令）的 args 不进闸门 —— 参数体合法引用拒答字样，扫了就误伤；
+  它们只进放行后审计：真漏了会打 `PASS-STREAM-LEAK` / `⚠LEAK`。
+  仍不在覆盖面的：shell 命令里嵌的拒答散文（`gh issue comment --body …`）、
+  args 非载体键（`content`/`command`/`code` 等）里的拒答 —— 刻意取舍，防误伤。
 
 **排障顺序**：客户端收到拒绝但日志无 `PASS-REFUSAL` → 先看 `PASS-GATE`，
 再看 `state/capture/in-*.sse` 的原始帧形状，**不要先怀疑判定引擎**。
+若拒答出现在工具调用内部（`fc=1` 且 `refusal=no`），检查该工具名是否命中消息型白名单
+—— 未命中的自定义消息工具需要扩展 `FC_MESSAGE_TOOL`。
 
 ### 判断路径是否真的经过 divert
 

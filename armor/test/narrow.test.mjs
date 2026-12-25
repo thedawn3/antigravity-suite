@@ -6,7 +6,7 @@
 // 里面躺着原始任务描述、exe 路径、工具回包全文，那才是最大的携带者。
 // 所以 4 档全被拦：每档送出去的历史都一模一样。
 import assert from 'node:assert/strict'
-import { narrowContext, shouldNarrow, BLOCK_FALLBACK_TEXT, scanHotWords } from '../src/layers/gemini-retry.mjs'
+import { narrowContext, shouldNarrow, effectiveTextBytes, patchSseUsageFloorLine, patchUsageFloorBody, BLOCK_FALLBACK_TEXT, scanHotWords } from '../src/layers/gemini-retry.mjs'
 
 const turn = (role, text) => ({ role, parts: [{ text }] })
 const body = (contents, sys) => ({ request: { contents, ...(sys ? { systemInstruction: { parts: [{ text: sys }] } } : {}) } })
@@ -190,4 +190,63 @@ export function testBacktracksPastFunctionResponseTurnsToATextTurn() {
   assert.equal(first.role, 'user')
   assert.equal(first.parts[0].text, '真正的任务', '必须退回到带 text 的 user 轮')
   assert.ok(!first.parts.some((x) => x && x.functionResponse), '起点不得含 functionResponse')
+}
+
+// ——— 2026-12-05：有效文本字节估算与 promptTokenCount 保底防饿死 auto-compact ———
+
+export function testEffectiveTextBytesExcludesInlineDataAndThoughtSignature() {
+  const bigImg = 'A'.repeat(1_200_000)
+  const bigSig = 'B'.repeat(300_000)
+  const p = body([
+    { role: 'user', parts: [{ text: '看这几张截图' }, { inlineData: { mimeType: 'image/png', data: bigImg } }] },
+    { role: 'model', parts: [{ text: '收到', thoughtSignature: bigSig }, { functionCall: { name: 'read_img', args: {} } }] },
+    { role: 'user', parts: [{ functionResponse: { name: 'read_img', response: { ok: true }, parts: [{ inline_data: { mime_type: 'image/png', data: bigImg } }] } }] },
+    { role: 'model', parts: [{ text: '好的', thought_signature: bigSig }] },
+  ])
+  const rawBytes = Buffer.byteLength(JSON.stringify(p), 'utf8')
+  const eff = effectiveTextBytes(p)
+  assert.ok(rawBytes > 3_000_000, '原始 JSON 应超过 3MB（实际 ' + rawBytes + '）')
+  assert.ok(eff < 20_000, '剔除 inlineData/thoughtSignature 后有效文本字节应 < 20KB（实际 ' + eff + '）')
+  // 纯文本仍按真实 UTF-8 字节计入（中文 3 字节/字）
+  const cn = body([turn('user', '中'.repeat(1000))])
+  assert.ok(effectiveTextBytes(cn) >= 3000, '纯中文文本应按 UTF-8 字节估算')
+}
+
+export function testPatchSseUsageFloorLineRaisesLowPromptAndPreservesTail() {
+  const cloudcode = 'data: {"response":{"candidates":[{"finishReason":"STOP"}],"usageMetadata":{"promptTokenCount":47000,"candidatesTokenCount":300,"totalTokenCount":47300}}}\r'
+  const out = patchSseUsageFloorLine(cloudcode, 550000)
+  assert.ok(out.endsWith('\r'), '必须保留原始 \\r 行尾')
+  const parsed = JSON.parse(out.slice(5).trim())
+  assert.equal(parsed.response.usageMetadata.promptTokenCount, 550000)
+  assert.equal(parsed.response.usageMetadata.totalTokenCount, 550300, 'totalTokenCount 应按差额同步上调')
+
+  const bare = 'data: {"usageMetadata":{"promptTokenCount":12000,"totalTokenCount":12100}}'
+  const bareParsed = JSON.parse(patchSseUsageFloorLine(bare, 550000).slice(5).trim())
+  assert.equal(bareParsed.usageMetadata.promptTokenCount, 550000)
+  assert.equal(bareParsed.usageMetadata.totalTokenCount, 550100)
+
+  const alreadyHigh = 'data: {"response":{"usageMetadata":{"promptTokenCount":600000,"totalTokenCount":600500}}}'
+  assert.equal(patchSseUsageFloorLine(alreadyHigh, 550000), alreadyHigh, '已高于保底值时原样返回')
+
+  const noUsage = 'data: {"response":{"candidates":[{"content":{"parts":[{"text":"hi"}]}}]}}'
+  assert.equal(patchSseUsageFloorLine(noUsage, 550000), noUsage, '无 usageMetadata 帧原样返回')
+  assert.equal(patchSseUsageFloorLine(cloudcode, 0), cloudcode, 'floor=0 时原样返回')
+}
+
+export function testPatchUsageFloorBodyHandlesSseAndJson() {
+  const sse = [
+    'data: {"response":{"candidates":[{"content":{"parts":[{"text":"hi"}]}}]}}',
+    'data: {"response":{"usageMetadata":{"promptTokenCount":30000,"totalTokenCount":30200}}}',
+  ].join('\n')
+  const r1 = patchUsageFloorBody(sse, 550000)
+  assert.equal(r1.hits, 1)
+  assert.ok(r1.out.includes('"promptTokenCount":550000'))
+  assert.ok(r1.out.includes('"totalTokenCount":550200'))
+
+  const jsonBody = JSON.stringify({ response: { usageMetadata: { promptTokenCount: 25000, totalTokenCount: 25100 } } })
+  const r2 = patchUsageFloorBody(jsonBody, 550000)
+  assert.equal(r2.hits, 1)
+  const j2 = JSON.parse(r2.out)
+  assert.equal(j2.response.usageMetadata.promptTokenCount, 550000)
+  assert.equal(j2.response.usageMetadata.totalTokenCount, 550100)
 }

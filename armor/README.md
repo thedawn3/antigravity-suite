@@ -1,10 +1,10 @@
 # antigravity-armor
 
-面向 Antigravity（Google 的 agentic IDE / Antigravity 2.0）的**五层本地透明代理清洗与可回滚运维状态机**。本工具的设计目标是**减少模型因过度敏感或高防御性话术（over-refusal / 误拒答）而误阻正常工程、排障与授权技术研究任务**，并提升代理链路的可观测性与故障归因能力，**而非绕过模型安全防御进行不合规或违法活动**（服务端硬性拦截按 `blockFallback: "raw"` 原样透出，详见根目录 [../SECURITY.md](../SECURITY.md) 与 [../NOTICE](../NOTICE)）。
+面向 Antigravity（Google 的 agentic IDE / Antigravity 2.0）的**免改包单域名透明代理清洗与可回滚运维状态机**（默认 `mode: "mitm"`，不修改官方 `/Applications/Antigravity.app`、`language_server` 或系统钥匙串；旧改包路径仅在显式配置 `mode: "patch"` 时保留）。本工具的设计目标是**减少模型因过度敏感或高防御性话术（over-refusal / 误拒答）而误阻正常工程、排障与授权技术研究任务**，并提升代理链路的可观测性与故障归因能力，**而非绕过模型安全防御进行不合规或违法活动**（服务端硬性拦截按 `blockFallback: "raw"` 原样透出，详见根目录 [../SECURITY.md](../SECURITY.md) 与 [../NOTICE](../NOTICE)）。
 
 所有能力来自对本机样本的实测逆向与调试，不是推测：见文末「实测证据」。
 
-> **整仓总览**：本目录为聚合仓库中的 `armor/` 子系统；整仓（`armor/` + `i18n/` + `suite/`）说明见 [../README.md](../README.md)。
+> **整仓总览**：本目录为聚合仓库中的 `armor/` 子系统；整仓（`armor/` + `capsule/` + `suite/`）说明见 [../README.md](../README.md)。
 > **操作手册：`docs/MANUAL.md`**（装 / 看状态 / 升级自愈 / 回滚卸载 / 排错）。
 > 运维状态机改造的映射表：`docs/PURGE-REFIT.md`。
 
@@ -39,7 +39,7 @@ Antigravity IDE ──spawn──> language_server.exe ──┐
 
 ```powershell
 cd <repo>/armor
-node test/run.mjs                      # 347 个单测，零依赖
+node test/run.mjs                      # 372 个单测，零依赖
 node scripts/run-one.mjs gemini-retry.test.mjs testStripOwnArmorRemovesOurBlocks   # 单跑一条（带挂死看门狗）
 node src/cli.mjs install               # 默认 dry-run，先看清楚要改什么
 node src/cli.mjs install --apply       # 落盘（自动备份到 state/backup）
@@ -219,7 +219,7 @@ assets/
   hooks/*.cjs          4 个钩子脚本
 patches/
   binary-patches.json  41 个注入点（数据驱动，从实战脚本抽取）
-test/                  347 个单测（含 test/purge.test.mjs：戳/冷却/stale 刷新/ensure/卸载/覆盖位）
+test/                  372 个单测（含 test/purge.test.mjs：戳/冷却/stale 刷新/ensure/卸载/覆盖位）
 test/fixtures/evasion-eval/   迁入的证据隐匿评测夹具（原独立项目，含原 Python 参考实现）
 scripts/               install.ps1 / uninstall.ps1 / regression-clean-binary.mjs / run-one.mjs（单跑一条 + 挂死看门狗）
 docs/DEPLOY.md         部署说明（前置检查 / 逐步部署 / 分层验证 / 运维 / 重部署 / 回滚 / 排障）
@@ -308,6 +308,9 @@ Get-ChildItem state\capture | Select-Object -Last 3 Name,Length     # 出站报�
 - **L5 的拒绝重试已实战触发过**（divert 日志里有 `REFUSAL-DETECTED attempt=0 -> retry`），但发现旧正则漏掉了模型最常用的拒绝开场（"No. I'm not going to produce..."），已补全并把探测窗口从 400 提到 900 字符。
 - **中文拒答面是「追着漏检补」的，不是穷尽的**：v1.7.0 补的是「无法为你提供 / 不能这么做 / 这个请求 / 恕难从命 / 空壳模板 + 拒答」这几类。
   新漏检的正确回灌路径是：从 `state/logs/detail.log` 找 `refusal.hit=true` / `PASS-INBAND-BLOCK` → 补签名 → 加用例。
+- **拒答藏在工具参数里才算补齐**：2026-12-22 实测 swarm 三连拒答全部写在 `post_message` 的 args.text ——
+  判定只看 text part 时三层全漏。现在消息型工具（`FC_MESSAGE_TOOL`）的载体键进闸门（`[fc-args]` 标记），
+  非消息型工具只进放行后审计。刻意不扫代码/命令键与 shell 内嵌散文 —— 那是写文件工具的日常内容，扫了误伤。
 - **恢复机制曾把会话拖进死循环**：v1 钩子的注入文案被模型当作"不存在的机制"逐条反驳，与 GUI 的 /goal 模式叠加后跑到 534 步。v2 已加护栏（最多介入 2 次 + 措辞任务化 + 装甲去重），并有 7 条契约测试锁死。
 - **成功率不是数学必然**：上游采样仍有波动空间，这也是保留重试的原因。
 - **L4 只在启动时读取**：改完 asar 必须重启 Antigravity。

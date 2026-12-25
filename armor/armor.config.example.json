@@ -1,4 +1,5 @@
 {
+  "mode": "mitm",
   "paths": {
     "antigravityRoot": "/Applications/Antigravity.app/Contents",
     "geminiHome": "~/.gemini",
@@ -43,6 +44,7 @@
     "narrowToolChars": 600,
     "narrowMaxContents": 40,
     "maxRequestBytes": 3500000,
+    "oversizePromptTokenFloor": 550000,
     "rotateSession": false,
     "rotateTrajectory": false,
     "capture": false,
@@ -58,6 +60,7 @@
     "captureMaxBytes": 524288000
   },
   "hooks": {
+    "enabled": false,
     "globalRoots": [
       "~/.gemini/config",
       "~/.gemini",
@@ -75,6 +78,13 @@
     "markers": {
       "geminiMd": "<!-- ws-conventions v1 -->"
     }
+  },
+  "mitm": {
+    "dir": "~/.aarmor/mitm",
+    "hosts": [
+      "daily-cloudcode-pa.googleapis.com"
+    ],
+    "shellProfile": ""
   },
   "purge": {
     "autoEnsure": true,

@@ -19,12 +19,14 @@ export function loadConfig(overrides = {}) {
 
   return {
     raw: cfg,
+    mode: cfg.mode || 'mitm',
     projectRoot: PROJECT_ROOT,
     stateDir,
     backupDir: join(stateDir, 'backup'),
     logDir: join(stateDir, 'logs'),
     captureDir: join(stateDir, 'capture'),
     purgeDir: join(stateDir, 'purge'),
+    mitmDir: expand(cfg.mitm?.dir || '~/.aarmor/mitm'),
     antigravityRoot: root,
     binaryPath: join(root, cfg.binary.relative),
     asarPath: join(root, cfg.ide.relative),
@@ -35,6 +37,7 @@ export function loadConfig(overrides = {}) {
     binary: cfg.binary,
     ide: cfg.ide,
     divert: cfg.divert,
+    mitm: cfg.mitm || {},
     hooks: cfg.hooks,
     rules: cfg.rules,
     purge: cfg.purge || {},
